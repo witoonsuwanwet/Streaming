@@ -1,0 +1,1122 @@
+'use strict';
+
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+const { URL } = require('url');
+const { getLanAddresses, getPrimaryLanIp } = require('./network');
+const StreamManager = require('./stream-manager');
+const MseBridge = require('./mse-bridge');
+const InputBridge = require('./input-bridge');
+const SessionLockManager = require('./session-lock');
+const TvCaster = require('./tv-caster');
+const VddController = require('./vdd-controller');
+const TunnelManager = require('./tunnel-manager');
+const HotspotManager = require('./hotspot-manager');
+const MdnsResponder = require('./mdns-responder');
+
+const ROOT_DIR = path.resolve(__dirname, '..');
+const SETTINGS_PATH = path.join(ROOT_DIR, 'config', 'settings.json');
+const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+};
+
+function loadSettings() {
+  const raw = fs.readFileSync(SETTINGS_PATH, 'utf8');
+  return JSON.parse(raw);
+}
+
+function saveSettings(settings) {
+  fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2), 'utf8');
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve(text ? JSON.parse(text) : {});
+      } catch (e) {
+        reject(e);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function serveStaticFile(res, filePath) {
+  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+    return;
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  res.writeHead(200, {
+    'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+    'Cache-Control': 'no-store, no-cache, must-revalidate',
+    Pragma: 'no-cache',
+  });
+  fs.createReadStream(filePath).pipe(res);
+}
+
+function proxyWhep(req, res, targetPath, webrtcHttpPort) {
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => {
+    const body = Buffer.concat(chunks);
+    const headers = {};
+    if (req.headers['content-type']) headers['content-type'] = req.headers['content-type'];
+    if (body.length > 0) headers['content-length'] = body.length;
+
+    const proxyReq = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: webrtcHttpPort,
+        path: targetPath,
+        method: req.method,
+        headers,
+      },
+      (proxyRes) => {
+        const outHeaders = { ...proxyRes.headers };
+        if (outHeaders.location && outHeaders.location.startsWith('/')) {
+          outHeaders.location = `/whep${outHeaders.location}`;
+        }
+        res.writeHead(proxyRes.statusCode || 502, outHeaders);
+        proxyRes.pipe(res);
+      }
+    );
+
+    proxyReq.on('error', (err) => {
+      sendJson(res, 502, { error: `MediaMTX WHEP proxy error: ${err.message}` });
+    });
+
+    if (body.length > 0) proxyReq.write(body);
+    proxyReq.end();
+  });
+}
+
+function getClientIp(req) {
+  const raw = (req.socket && req.socket.remoteAddress) || 'unknown';
+  return raw.replace(/^::ffff:/, '');
+}
+
+async function main() {
+  const settings = loadSettings();
+  const manager = new StreamManager({ rootDir: ROOT_DIR, settings });
+  const lockManager = new SessionLockManager({ ttlMs: 30000 });
+  const mseBridge = new MseBridge({
+    ffmpegPath: manager.ffmpegPath,
+    webrtcHttpPort: settings.webrtcHttpPort,
+  });
+  const inputBridge = new InputBridge({ rootDir: ROOT_DIR, manager, lockManager });
+  const tvCaster = new TvCaster({
+    ffmpegPath: manager.ffmpegPath,
+    webrtcHttpPort: settings.webrtcHttpPort,
+    httpPort: settings.httpPort,
+  });
+  const vdd = new VddController({ rootDir: ROOT_DIR });
+  const tunnel = new TunnelManager({ rootDir: ROOT_DIR, httpPort: settings.httpPort });
+  const hotspot = new HotspotManager({ rootDir: ROOT_DIR, httpPort: settings.httpPort, settings });
+  const mdns = new MdnsResponder({ appPort: settings.httpPort });
+  let cachedVddStatus = await vdd.getStatus();
+
+  const modeArg = process.argv.find((a) => a.startsWith('--mode='));
+  let runtimeMode = (modeArg && modeArg.split('=')[1] === 'duplicate') ? 'duplicate' : 'extend';
+  const tunnelArg = process.argv.find((a) => a.startsWith('--tunnel='));
+  const startTunnelOnBoot = Boolean(tunnelArg && (tunnelArg.split('=')[1] === '1' || tunnelArg.split('=')[1] === 'true'));
+  const hotspotArg = process.argv.find((a) => a.startsWith('--hotspot='));
+  const startHotspotOnBoot = Boolean(hotspotArg && (hotspotArg.split('=')[1] === '1' || hotspotArg.split('=')[1] === 'true'));
+
+  console.log('======================================================');
+  console.log('  LAN Extend TV — Ultra-Low Latency Offline Streamer');
+  console.log(`  Mode: ${runtimeMode === 'duplicate' ? 'DUPLICATE ONLY (0 Virtual Displays)' : 'EXTEND + DUPLICATE'}`);
+  console.log('======================================================');
+  console.log('Detecting displays and GPU hardware encoders...');
+
+  await manager.init();
+  inputBridge.start();
+
+  if (runtimeMode === 'duplicate') {
+    // Duplicate-only mode: 0 virtual displays! Clean up any leftover VDD if currently active.
+    if (cachedVddStatus.deviceFound && cachedVddStatus.deviceStatus === 'Started') {
+      console.log('Duplicate-only mode: Disabling leftover virtual displays (0 VDD)...');
+      await vdd.setVirtualCount(0);
+      cachedVddStatus = await vdd.getStatus();
+      await manager.refreshDisplays();
+    }
+    const dup = manager.getDuplicateConfig();
+    dup.enabled = true;
+    if (dup.displayIndex >= manager.displays.length) dup.displayIndex = 0;
+    saveSettings(settings);
+  } else {
+    // Auto-create configured initial virtual displays on startup (safely skipped if VDD is not installed!)
+    const startupVddCount = Math.max(0, Math.min(10, Number(settings.startupVirtualCount) || 0));
+    if (startupVddCount > 0 && cachedVddStatus.deviceFound) {
+      const currentExt = manager.displays.filter((d) => !d.primary).length;
+      let vddRes = null;
+      if (cachedVddStatus.deviceStatus !== 'Started' || currentExt !== startupVddCount) {
+        console.log(`Startup VDD: Enabling ${startupVddCount} virtual display(s)...`);
+        vddRes = await vdd.setVirtualCount(startupVddCount);
+        cachedVddStatus = await vdd.getStatus();
+        if (!vddRes.ok) {
+          console.warn(`Startup VDD warning: ${vddRes.error || 'failed'}`);
+        }
+      }
+      let freshDisplays = await manager.refreshDisplays();
+      if (freshDisplays.length <= 1 && vddRes && vddRes.ok) {
+        // First-ever virtual display install on a fresh PC can take an extra moment for Windows DWM
+        await new Promise((r) => setTimeout(r, 2000));
+        freshDisplays = await manager.refreshDisplays();
+      }
+      const extended = freshDisplays.filter((d) => !d.primary);
+      if (extended.length > 0) {
+        while (settings.screens.length < startupVddCount) {
+          const num = settings.screens.length + 1;
+          settings.screens.push({
+            id: `tv${num}`,
+            name: `TV ${num}`,
+            enabled: true,
+            displayIndex: num,
+            captureMode: 'auto',
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrateKbps: 5000,
+          });
+        }
+        settings.screens.forEach((s, i) => {
+          if (extended[i]) {
+            s.displayIndex = extended[i].index;
+            s.width = extended[i].width;
+            s.height = extended[i].height;
+            s.enabled = true;
+          }
+        });
+        saveSettings(settings);
+      }
+    }
+  }
+
+  console.log(`Active Encoder : ${manager.getActiveEncoder()} (Available: ${manager.availableEncoders.map((e) => e.id).join(', ')})`);
+  console.log(`Displays Found : ${manager.displays.length}`);
+  manager.displays.forEach((d) => {
+    console.log(`  [${d.index}] ${d.label} (${d.deviceName})`);
+  });
+
+  await manager.startEnabledScreens(runtimeMode);
+
+  const server = http.createServer(async (req, res) => {
+    const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const pathname = parsedUrl.pathname;
+    const isExternal = tunnel.isExternalRequest(req);
+
+    // If a LAN/Hotspot client reaches the app directly on :8090, immediately mark it validated
+    // on the Captive Portal responder so Android/iOS always receives 204 / Success and stays connected.
+    if (!isExternal && hotspot.status === 'running') {
+      hotspot.markClientValidated(getClientIp(req));
+    }
+
+    // ===== Cloudflare Tunnel Security Guard =====
+    // 1. Admin & Host-Control endpoints are STRICTLY blocked over public Cloudflare Tunnel (LAN/localhost only!)
+    if (isExternal) {
+      const isBlockedAdmin =
+        pathname === '/admin' ||
+        pathname.startsWith('/admin.') ||
+        pathname.startsWith('/internal/') ||
+        pathname.startsWith('/api/vdd/') ||
+        pathname.startsWith('/api/system/') ||
+        pathname === '/api/mode' ||
+        pathname === '/api/global' ||
+        pathname === '/api/audio' ||
+        pathname.startsWith('/api/duplicate') ||
+        pathname.startsWith('/api/screens') ||
+        pathname.startsWith('/api/displays/') ||
+        pathname.startsWith('/api/tvs/') ||
+        pathname === '/api/tunnel/start' ||
+        pathname === '/api/tunnel/stop' ||
+        pathname === '/api/tunnel/pin' ||
+        pathname.startsWith('/api/hotspot/');
+
+      if (isBlockedAdmin) {
+        sendJson(res, 403, { error: 'Admin panel is restricted to local LAN / Host PC only' });
+        return;
+      }
+
+      // 2. PIN login endpoint for external viewers
+      if (pathname === '/api/tunnel/auth' && req.method === 'POST') {
+        try {
+          const body = await readJsonBody(req);
+          if (tunnel.verifyPin(body.pin)) {
+            res.writeHead(200, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Set-Cookie': tunnel.getAuthCookieHeader(),
+            });
+            res.end(JSON.stringify({ ok: true }));
+          } else {
+            sendJson(res, 401, { ok: false, error: 'รหัส PIN ไม่ถูกต้อง' });
+          }
+        } catch {
+          sendJson(res, 400, { ok: false, error: 'Invalid request' });
+        }
+        return;
+      }
+
+      // 3. Require PIN cookie (or ?pin=XXXX on URL) for external tunnel access
+      const isPublicStatic = pathname.endsWith('.css') || pathname.endsWith('.js') || pathname === '/favicon.ico';
+      if (!isPublicStatic && !tunnel.isAuthenticated(req, parsedUrl)) {
+        if (pathname.startsWith('/api/') || pathname.startsWith('/whep/')) {
+          sendJson(res, 401, { error: 'PIN required' });
+        } else {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(tunnel.renderPinGateHtml(pathname));
+        }
+        return;
+      }
+      // If authenticated via ?pin=XXXX query param, set cookie and redirect cleanly without ?pin in URL
+      if (parsedUrl.searchParams.has('pin') && tunnel.verifyPin(parsedUrl.searchParams.get('pin'))) {
+        res.writeHead(302, {
+          'Set-Cookie': tunnel.getAuthCookieHeader(),
+          Location: pathname || '/',
+        });
+        res.end();
+        return;
+      }
+    }
+
+    // Internal callbacks from Direct Pion WebRTC Engine for True On-Demand Encoding
+    const viewerEvtMatch = pathname.match(/^\/internal\/(viewer-join|viewer-leave)\/(tv\d+|mirror)$/);
+    if (viewerEvtMatch && req.method === 'POST') {
+      const evt = viewerEvtMatch[1];
+      const screenId = viewerEvtMatch[2];
+      if (evt === 'viewer-join') manager.onViewerJoin(screenId);
+      else manager.onViewerLeave(screenId);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    // 1. WHEP WebRTC Proxy
+    if (pathname.startsWith('/whep/')) {
+      const targetPath = pathname.slice('/whep'.length) + (parsedUrl.search || '');
+      proxyWhep(req, res, targetPath, settings.webrtcHttpPort);
+      return;
+    }
+
+    // 2. REST API
+    if (pathname === '/api/status' && req.method === 'GET') {
+      const status = manager.getStatus();
+      const browserTvs = tvCaster.getBrowserTvs();
+      status.screens.forEach((s) => {
+        s.mseViewers = mseBridge.getViewerCount(s.id);
+        s.lock = lockManager.getLock(s.id);
+      });
+      if (status.duplicate) {
+        status.duplicate.mseViewers = mseBridge.getViewerCount('mirror');
+        const presenceMirrorCount = browserTvs.filter((t) => t.screenId === 'mirror').length;
+        status.duplicate.connectedDevices = Math.max(
+          presenceMirrorCount,
+          status.duplicate.viewers || 0,
+          status.duplicate.mseViewers || 0
+        );
+      }
+      const hotspotState = hotspot.getStatus();
+      const primaryIp = (hotspotState.status === 'running' && hotspotState.ip) ? hotspotState.ip : getPrimaryLanIp();
+      sendJson(res, 200, {
+        ...status,
+        runtimeMode,
+        vdd: {
+          ...cachedVddStatus,
+          autoSyncVdd: settings.autoSyncVdd !== false,
+          autoCleanupVddOnExit: settings.autoCleanupVddOnExit !== false,
+          startupVirtualCount: Math.max(0, Math.min(10, Number(settings.startupVirtualCount) || 0)),
+        },
+        locks: lockManager.getAllLocks(),
+        browserTvs,
+        discoveredTvs: tvCaster.getDiscoveredTvs(),
+        remoteInputEnabled: inputBridge.enabled,
+        tunnel: isExternal ? { status: tunnel.status } : tunnel.getStatus(),
+        hotspot: isExternal ? { status: hotspot.status } : hotspotState,
+        mdns: isExternal ? null : mdns.getStatus(),
+        network: {
+          primaryIp,
+          addresses: getLanAddresses(),
+          httpPort: settings.httpPort,
+          tvUrl: `http://${primaryIp}:${settings.httpPort}`,
+          mdnsUrl: `http://tv.local:${settings.httpPort}`,
+          mdnsShortUrl: (mdns.getStatus().port80Active || hotspotState.status === 'running') ? 'http://tv.local' : null,
+          mirrorUrl: `http://${primaryIp}:${settings.httpPort}/mirror`,
+          adminUrl: `http://localhost:${settings.httpPort}/admin`,
+        },
+      });
+      return;
+    }
+
+    // Exclusive per-tab session lock API
+    if (pathname === '/api/locks/release' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const released = lockManager.releaseBySession(body.sessionId, body.screenId || null);
+        sendJson(res, 200, { ok: true, released });
+      } catch {
+        sendJson(res, 200, { ok: false });
+      }
+      return;
+    }
+
+    const lockMatch = pathname.match(/^\/api\/locks\/(tv\d+)\/(acquire|heartbeat|force-unlock)$/);
+    if (lockMatch && req.method === 'POST') {
+      const screenId = lockMatch[1];
+      const action = lockMatch[2];
+      try {
+        const body = await readJsonBody(req);
+        if (action === 'acquire') {
+          const result = lockManager.acquire(screenId, {
+            sessionId: body.sessionId,
+            clientIp: getClientIp(req),
+            deviceLabel: typeof body.deviceLabel === 'string' ? body.deviceLabel.slice(0, 40) : 'Browser',
+          });
+          sendJson(res, result.ok ? 200 : 409, result);
+          return;
+        }
+        if (action === 'heartbeat') {
+          const result = lockManager.heartbeat(screenId, body.sessionId);
+          sendJson(res, result.ok ? 200 : 409, result);
+          return;
+        }
+        if (action === 'force-unlock') {
+          lockManager.forceUnlock(screenId);
+          inputBridge.disconnectScreen(screenId);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+      } catch (e) {
+        sendJson(res, 400, { error: e.message });
+      }
+      return;
+    }
+
+    // LAN TV Discovery & Casting API
+    if (pathname === '/api/tvs/scan' && req.method === 'POST') {
+      const discoveredTvs = await tvCaster.scanLanTvs(2200);
+      sendJson(res, 200, {
+        ok: true,
+        discoveredTvs,
+        browserTvs: tvCaster.getBrowserTvs(),
+      });
+      return;
+    }
+
+    if (pathname === '/api/tvs/push-cast' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        if (body.screenId && body.screenId !== 'mirror') {
+          // Release any old lock on that Extend screen so Admin push-cast always succeeds
+          lockManager.forceUnlock(body.screenId);
+        }
+        const result = tvCaster.pushCastToBrowser(body.sessionId, body.screenId || null);
+        sendJson(res, result.ok ? 200 : 404, result);
+      } catch (e) {
+        sendJson(res, 400, { error: e.message });
+      }
+      return;
+    }
+
+    if (pathname === '/api/tvs/dlna-cast' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const result = body.screenId
+          ? await tvCaster.castViaDlna(body.ip, body.screenId)
+          : await tvCaster.stopDlnaCast(body.ip);
+        sendJson(res, 200, result);
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e.message });
+      }
+      return;
+    }
+
+    const castTsMatch = pathname.match(/^\/cast\/(tv\d+|mirror)\.ts$/);
+    if (castTsMatch && req.method === 'GET') {
+      tvCaster.serveHttpTsStream(req, res, castTsMatch[1]);
+      return;
+    }
+
+    // Instant lightweight JPEG thumbnail (/api/thumb/tv1 or /api/thumb/mirror) — ~14 KB, cached 1s in RAM!
+    const thumbMatch = pathname.match(/^\/api\/thumb\/(tv\d+|mirror)$/);
+    if (thumbMatch && req.method === 'GET') {
+      const targetId = thumbMatch[1];
+      const screen = targetId === 'mirror'
+        ? manager.getDuplicateConfig()
+        : settings.screens.find((s) => s.id === targetId);
+      if (!screen) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const disp = manager.displays[screen.displayIndex] || manager.displays[0];
+      if (!disp) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const buf = await vdd.captureThumbnailBuffer(disp, 1000);
+      if (!buf) {
+        res.writeHead(503);
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg',
+        'Content-Length': buf.length,
+        'Cache-Control': 'no-store',
+      });
+      res.end(buf);
+      return;
+    }
+
+    // ===== Integrated Virtual Display (MttVDD) Control & Window Rescue API =====
+    if (pathname === '/api/vdd/status' && req.method === 'GET') {
+      cachedVddStatus = await vdd.getStatus();
+      sendJson(res, 200, {
+        ...cachedVddStatus,
+        autoSyncVdd: settings.autoSyncVdd !== false,
+        autoCleanupVddOnExit: settings.autoCleanupVddOnExit !== false,
+      });
+      return;
+    }
+
+    if (pathname === '/api/vdd/rescue' && req.method === 'POST') {
+      const result = await vdd.rescueWindows();
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (pathname === '/api/vdd/set-count' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const targetCount = Math.max(0, Math.min(10, Number(body.count) || 0));
+        if (targetCount === 0) {
+          // Stop all running streams before tearing down virtual displays
+          for (const s of settings.screens) {
+            s.enabled = false;
+            manager.stopScreen(s.id);
+          }
+          saveSettings(settings);
+        }
+        const resVdd = await vdd.setVirtualCount(targetCount);
+        cachedVddStatus = await vdd.getStatus();
+        const displays = await manager.refreshDisplays();
+
+        // Optionally auto-map extended displays to TVs
+        if (body.autoAssign && targetCount > 0) {
+          const extended = displays.filter((d) => !d.primary);
+          settings.screens.forEach((s, i) => {
+            if (extended[i]) {
+              s.displayIndex = extended[i].index;
+              s.width = extended[i].width;
+              s.height = extended[i].height;
+              s.enabled = true;
+            } else {
+              s.enabled = false;
+              manager.stopScreen(s.id);
+            }
+          });
+          saveSettings(settings);
+          for (const s of settings.screens) {
+            if (s.enabled) manager.startScreen(s.id);
+          }
+        }
+        sendJson(res, resVdd.ok ? 200 : 500, { ...resVdd, vdd: cachedVddStatus, displays });
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e.message });
+      }
+      return;
+    }
+
+    if (pathname === '/api/vdd/settings' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        if (typeof body.autoSyncVdd === 'boolean') settings.autoSyncVdd = body.autoSyncVdd;
+        if (typeof body.autoCleanupVddOnExit === 'boolean') settings.autoCleanupVddOnExit = body.autoCleanupVddOnExit;
+        if (typeof body.startupVirtualCount === 'number') {
+          settings.startupVirtualCount = Math.max(0, Math.min(10, Math.round(body.startupVirtualCount)));
+        }
+        saveSettings(settings);
+        sendJson(res, 200, { ok: true });
+      } catch (e) {
+        sendJson(res, 400, { error: e.message });
+      }
+      return;
+    }
+
+    if (pathname === '/api/system/shutdown' && req.method === 'POST') {
+      sendJson(res, 200, { ok: true, message: 'กำลังดึงหน้าต่างกลับจอหลัก ลบจอเสมือน และปิดระบบ...' });
+      setTimeout(() => shutdown('WEB_SHUTDOWN'), 150);
+      return;
+    }
+
+    if (pathname === '/api/displays/refresh' && req.method === 'POST') {
+      cachedVddStatus = await vdd.getStatus();
+      const displays = await manager.refreshDisplays();
+      sendJson(res, 200, { displays, vdd: cachedVddStatus });
+      return;
+    }
+
+    if (pathname === '/api/displays/auto-assign' && req.method === 'POST') {
+      const displays = await manager.refreshDisplays();
+      const extended = displays.filter((d) => !d.primary);
+      settings.screens.forEach((s, i) => {
+        if (extended[i]) {
+          s.displayIndex = extended[i].index;
+          s.width = extended[i].width;
+          s.height = extended[i].height;
+          s.enabled = true;
+        } else if (i === 0 && displays[0]) {
+          s.displayIndex = 0;
+          s.enabled = true;
+        } else {
+          s.enabled = false;
+        }
+      });
+      saveSettings(settings);
+      for (const s of settings.screens) {
+        if (s.enabled) manager.startScreen(s.id);
+        else manager.stopScreen(s.id);
+      }
+      sendJson(res, 200, { ok: true, displays, screens: settings.screens });
+      return;
+    }
+
+    if (pathname === '/api/settings/audio' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        if (typeof body.muteHostSpeaker === 'boolean') {
+          const r = await manager.applyHostSpeakerMute(body.muteHostSpeaker);
+          saveSettings(settings);
+          sendJson(res, r.ok ? 200 : 400, r);
+          return;
+        }
+        if (typeof body.enabled === 'boolean') settings.audioEnabled = body.enabled;
+        if (typeof body.device === 'string') settings.audioDevice = body.device;
+        saveSettings(settings);
+        await manager.refreshAudioDevices();
+        if (settings.audioEnabled) manager.startAudioStream();
+        else manager.stopAudioStream();
+        sendJson(res, 200, { ok: true });
+      } catch (e) {
+        sendJson(res, 400, { error: e.message });
+      }
+      return;
+    }
+
+    if (pathname === '/api/audio/refresh' && req.method === 'POST') {
+      const devices = await manager.refreshAudioDevices();
+      sendJson(res, 200, { devices });
+      return;
+    }
+
+    if (pathname === '/api/settings/global' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        if (body.encoder) settings.encoder = body.encoder;
+        if (body.h264Profile) settings.h264Profile = body.h264Profile;
+        if (typeof body.autoQuality === 'boolean') {
+          settings.autoQuality = body.autoQuality;
+          if (body.autoQuality) {
+            settings.screens.forEach((s) => { s.manualQuality = false; });
+          }
+        }
+        if (typeof body.onDemandEncoding === 'boolean') {
+          settings.onDemandEncoding = body.onDemandEncoding;
+        }
+        if (typeof body.networkMode === 'string') {
+          settings.networkMode = body.networkMode;
+        }
+        if (typeof body.remoteInputEnabled === 'boolean') {
+          inputBridge.enabled = body.remoteInputEnabled;
+        }
+        saveSettings(settings);
+        for (const s of settings.screens) {
+          if (s.enabled) manager.startScreen(s.id);
+        }
+        sendJson(res, 200, { ok: true });
+      } catch (e) {
+        sendJson(res, 400, { error: e.message });
+      }
+      return;
+    }
+
+    // Add a new dynamic TV screen slot (tv4, tv5, ...) — optionally creates a new Virtual Display too!
+    if (pathname === '/api/screens' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        let displays = await manager.refreshDisplays();
+        const usedNums = new Set(
+          settings.screens.map((s) => {
+            const m = s.id.match(/^tv(\d+)$/);
+            return m ? Number(m[1]) : 0;
+          })
+        );
+        let nextNum = 1;
+        while (usedNums.has(nextNum)) nextNum++;
+        const newId = `tv${nextNum}`;
+
+        // If autoSyncVdd is ON and VDD device is installed, automatically create another virtual display if needed
+        const targetTvCount = settings.screens.length + 1;
+        cachedVddStatus = await vdd.getStatus();
+        const currentExtended = displays.filter((d) => !d.primary).length;
+        if (settings.autoSyncVdd !== false && cachedVddStatus.deviceFound && currentExtended < targetTvCount) {
+          await vdd.setVirtualCount(targetTvCount);
+          cachedVddStatus = await vdd.getStatus();
+          displays = await manager.refreshDisplays();
+        }
+
+        const usedDisplays = new Set(settings.screens.map((s) => Number(s.displayIndex)));
+        const freeExt = displays.find((d) => !d.primary && !usedDisplays.has(d.index));
+        const fallbackExt = displays.find((d) => !d.primary);
+        const chosenDisp = freeExt || fallbackExt || displays[0] || { index: 0, width: 1920, height: 1080 };
+
+        const newScreen = {
+          id: newId,
+          name: (typeof body.name === 'string' && body.name.trim()) ? body.name.trim().slice(0, 32) : `TV ${nextNum}`,
+          enabled: body.enabled !== false,
+          displayIndex: typeof body.displayIndex === 'number' ? body.displayIndex : chosenDisp.index,
+          captureMode: body.captureMode || 'auto',
+          width: Number(body.width) || chosenDisp.width || 1920,
+          height: Number(body.height) || chosenDisp.height || 1080,
+          fps: Number(body.fps) || 60,
+          bitrateKbps: Number(body.bitrateKbps) || 5000,
+        };
+
+        settings.screens.push(newScreen);
+        saveSettings(settings);
+        if (newScreen.enabled) {
+          manager.startScreen(newId);
+        }
+        sendJson(res, 200, { ok: true, screen: newScreen, displays, vdd: cachedVddStatus });
+      } catch (e) {
+        sendJson(res, 400, { error: e.message });
+      }
+      return;
+    }
+
+    const openBrowserMatch = pathname.match(/^\/api\/screens\/(tv\d+)\/open-browser$/);
+    if (openBrowserMatch && req.method === 'POST') {
+      const result = manager.openIsolatedBrowserForScreen(openBrowserMatch[1]);
+      sendJson(res, result.ok ? 200 : 400, result);
+      return;
+    }
+
+    const deleteScreenMatch = pathname.match(/^\/api\/screens\/(tv\d+)$/);
+    if (deleteScreenMatch && req.method === 'DELETE') {
+      const screenId = deleteScreenMatch[1];
+      if (settings.screens.length <= 1) {
+        sendJson(res, 400, { error: 'ต้องเหลือจอ TV อย่างน้อย 1 จอ' });
+        return;
+      }
+      const idx = settings.screens.findIndex((s) => s.id === screenId);
+      if (idx === -1) {
+        sendJson(res, 404, { error: 'Screen not found' });
+        return;
+      }
+      manager.stopScreen(screenId);
+      lockManager.forceUnlock(screenId);
+      inputBridge.disconnectScreen(screenId);
+      settings.screens.splice(idx, 1);
+      saveSettings(settings);
+
+      // If autoSyncVdd is ON, rescue any windows and shrink virtual displays to match remaining TVs
+      cachedVddStatus = await vdd.getStatus();
+      if (settings.autoSyncVdd !== false && cachedVddStatus.deviceFound && cachedVddStatus.configuredCount > settings.screens.length) {
+        await vdd.setVirtualCount(settings.screens.length);
+        cachedVddStatus = await vdd.getStatus();
+        await manager.refreshDisplays();
+      }
+      sendJson(res, 200, { ok: true, vdd: cachedVddStatus });
+      return;
+    }
+
+    const screenMatch = pathname.match(/^\/api\/screens\/(tv\d+)(?:\/(start|stop))?$/);
+    if (screenMatch && req.method === 'POST') {
+      const screenId = screenMatch[1];
+      const action = screenMatch[2];
+      const screen = settings.screens.find((s) => s.id === screenId);
+      if (!screen) {
+        sendJson(res, 404, { error: 'Screen not found' });
+        return;
+      }
+
+      if (action === 'start') {
+        await manager.refreshDisplays();
+        screen.enabled = true;
+        saveSettings(settings);
+        manager.startScreen(screenId);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (action === 'stop') {
+        screen.enabled = false;
+        saveSettings(settings);
+        manager.stopScreen(screenId);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      try {
+        const body = await readJsonBody(req);
+        if (typeof body.name === 'string') screen.name = body.name.slice(0, 32);
+        if (typeof body.displayIndex === 'number') screen.displayIndex = body.displayIndex;
+        if (typeof body.captureMode === 'string') screen.captureMode = body.captureMode;
+        if (typeof body.width === 'number') { screen.width = body.width; screen.manualQuality = true; }
+        if (typeof body.height === 'number') { screen.height = body.height; screen.manualQuality = true; }
+        if (typeof body.fps === 'number') { screen.fps = body.fps; screen.manualQuality = true; }
+        if (typeof body.bitrateKbps === 'number') { screen.bitrateKbps = body.bitrateKbps; screen.manualQuality = true; }
+        if (typeof body.manualQuality === 'boolean') screen.manualQuality = body.manualQuality;
+        if (typeof body.enabled === 'boolean') screen.enabled = body.enabled;
+        saveSettings(settings);
+        await manager.refreshDisplays();
+        if (screen.enabled) {
+          manager.startScreen(screenId);
+        } else {
+          manager.stopScreen(screenId);
+        }
+        sendJson(res, 200, { ok: true, screen });
+      } catch (e) {
+        sendJson(res, 400, { error: e.message });
+      }
+      return;
+    }
+
+    // ===== PC Offline Wi-Fi Hotspot (Windows Wi-Fi Direct SoftAP — Zero Internet Needed!) =====
+    if (pathname === '/api/hotspot/start' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const ssid = typeof body.ssid === 'string' && body.ssid.trim() ? body.ssid.trim().slice(0, 30) : hotspot.ssid;
+        const password = typeof body.password === 'string' && body.password.trim().length >= 8 ? body.password.trim().slice(0, 32) : hotspot.password;
+        const captivePopup = typeof body.captivePopup === 'boolean' ? body.captivePopup : hotspot.captivePopup;
+        settings.hotspot = { ...(settings.hotspot || {}), ssid, password, captivePopup };
+        saveSettings(settings);
+        const hst = await hotspot.start({ ssid, password, captivePopup, restart: true });
+        manager.setHotspotActive(hst.status === 'running');
+        sendJson(res, hst.status === 'error' ? 500 : 200, { ok: hst.status === 'running', hotspot: hst });
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e.message });
+      }
+      return;
+    }
+
+    if (pathname === '/api/hotspot/settings' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        if (typeof body.captivePopup === 'boolean') {
+          hotspot.setCaptivePopup(body.captivePopup);
+          settings.hotspot = {
+            ssid: hotspot.ssid,
+            password: hotspot.password,
+            ...(settings.hotspot || {}),
+            captivePopup: body.captivePopup,
+          };
+          saveSettings(settings);
+        }
+        sendJson(res, 200, { ok: true, hotspot: hotspot.getStatus() });
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e.message });
+      }
+      return;
+    }
+
+    if (pathname === '/api/hotspot/stop' && req.method === 'POST') {
+      hotspot.stop();
+      manager.setHotspotActive(false);
+      sendJson(res, 200, { ok: true, hotspot: hotspot.getStatus() });
+      return;
+    }
+
+    // ===== Cloudflare Tunnel Online Backup Control API (LAN/Localhost Only) =====
+    if (pathname === '/api/tunnel/start' && req.method === 'POST') {
+      const st = await tunnel.start();
+      if (st.status === 'running') manager.setTunnelActive(true);
+      sendJson(res, st.status === 'error' ? 500 : 200, { ok: st.status === 'running' || st.status === 'starting', tunnel: st });
+      return;
+    }
+
+    if (pathname === '/api/tunnel/stop' && req.method === 'POST') {
+      tunnel.stop();
+      manager.setTunnelActive(false);
+      sendJson(res, 200, { ok: true, tunnel: tunnel.getStatus() });
+      return;
+    }
+
+    if (pathname === '/api/tunnel/pin' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        if (typeof body.requirePin === 'boolean') tunnel.setRequirePin(body.requirePin);
+        if (body.regenerate) tunnel.regeneratePin();
+        sendJson(res, 200, { ok: true, tunnel: tunnel.getStatus() });
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e.message });
+      }
+      return;
+    }
+
+    // ===== Duplicate Broadcast Mode API (1-to-Many, Unlimited Devices, 0 Virtual Displays Needed) =====
+    if (pathname === '/api/mode' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const nextMode = body.mode === 'duplicate' ? 'duplicate' : 'extend';
+        runtimeMode = nextMode;
+        manager.runtimeMode = nextMode;
+
+        if (nextMode === 'duplicate') {
+          for (const s of settings.screens) {
+            manager.stopScreen(s.id);
+          }
+          cachedVddStatus = await vdd.getStatus();
+          if (cachedVddStatus.deviceFound && cachedVddStatus.deviceStatus === 'Started') {
+            await vdd.setVirtualCount(0);
+            cachedVddStatus = await vdd.getStatus();
+          }
+          await manager.refreshDisplays();
+          const dup = manager.getDuplicateConfig();
+          dup.enabled = true;
+          if (dup.displayIndex >= manager.displays.length) dup.displayIndex = 0;
+          saveSettings(settings);
+          manager.startScreen('mirror');
+        } else {
+          const targetVdd = Math.max(1, Math.min(10, Number(settings.startupVirtualCount) || settings.screens.length || 1));
+          cachedVddStatus = await vdd.getStatus();
+          if (cachedVddStatus.deviceFound && cachedVddStatus.deviceStatus !== 'Started') {
+            await vdd.setVirtualCount(targetVdd);
+            cachedVddStatus = await vdd.getStatus();
+          }
+          const displays = await manager.refreshDisplays();
+          const extended = displays.filter((d) => !d.primary);
+          if (extended.length > 0) {
+            settings.screens.forEach((s, i) => {
+              if (extended[i]) {
+                s.displayIndex = extended[i].index;
+                s.enabled = true;
+              }
+            });
+            saveSettings(settings);
+          }
+          for (const s of settings.screens) {
+            if (s.enabled) manager.startScreen(s.id);
+          }
+        }
+        sendJson(res, 200, { ok: true, runtimeMode, vdd: cachedVddStatus, displays: manager.displays });
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e.message });
+      }
+      return;
+    }
+
+    if (pathname === '/api/duplicate/start' && req.method === 'POST') {
+      await manager.refreshDisplays();
+      const dup = manager.getDuplicateConfig();
+      dup.enabled = true;
+      if (dup.displayIndex >= manager.displays.length) dup.displayIndex = 0;
+      saveSettings(settings);
+      manager.startScreen('mirror');
+      sendJson(res, 200, { ok: true, duplicate: dup });
+      return;
+    }
+
+    if (pathname === '/api/duplicate/stop' && req.method === 'POST') {
+      const dup = manager.getDuplicateConfig();
+      dup.enabled = false;
+      saveSettings(settings);
+      manager.stopScreen('mirror');
+      sendJson(res, 200, { ok: true, duplicate: dup });
+      return;
+    }
+
+    if (pathname === '/api/duplicate' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const dup = manager.getDuplicateConfig();
+        if (typeof body.name === 'string') dup.name = body.name.trim().slice(0, 40) || 'Duplicate';
+        if (typeof body.displayIndex === 'number') dup.displayIndex = body.displayIndex;
+        if (typeof body.captureMode === 'string') dup.captureMode = body.captureMode;
+        if (typeof body.width === 'number') { dup.width = body.width; dup.manualQuality = true; }
+        if (typeof body.height === 'number') { dup.height = body.height; dup.manualQuality = true; }
+        if (typeof body.fps === 'number') { dup.fps = body.fps; dup.manualQuality = true; }
+        if (typeof body.bitrateKbps === 'number') { dup.bitrateKbps = body.bitrateKbps; dup.manualQuality = true; }
+        if (typeof body.manualQuality === 'boolean') dup.manualQuality = body.manualQuality;
+        if (typeof body.allowControl === 'boolean') {
+          dup.allowControl = body.allowControl;
+          if (!dup.allowControl) inputBridge.disconnectScreen('mirror');
+        }
+        if (body.audioMode === 'system' || body.audioMode === 'display') dup.audioMode = body.audioMode;
+        if (typeof body.enabled === 'boolean') dup.enabled = body.enabled;
+        saveSettings(settings);
+        await manager.refreshDisplays();
+        if (dup.enabled) {
+          manager.startScreen('mirror');
+        } else {
+          manager.stopScreen('mirror');
+        }
+        sendJson(res, 200, { ok: true, duplicate: dup });
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e.message });
+      }
+      return;
+    }
+
+    // 3. Static Routes
+    if (pathname === '/' || pathname === '/mirror' || /^\/tv\d+$/.test(pathname)) {
+      serveStaticFile(res, path.join(PUBLIC_DIR, 'index.html'));
+      return;
+    }
+    if (pathname === '/wall') {
+      serveStaticFile(res, path.join(PUBLIC_DIR, 'wall.html'));
+      return;
+    }
+    if (pathname === '/admin') {
+      serveStaticFile(res, path.join(PUBLIC_DIR, 'admin.html'));
+      return;
+    }
+
+    const safeRel = path.normalize(pathname).replace(/^(\.\.[/\\])+/, '');
+    serveStaticFile(res, path.join(PUBLIC_DIR, safeRel));
+  });
+
+  // WebSocket Upgrade: MSE fMP4 fallback (/ws/mse/tv1) AND Remote Input (/ws/input/tv1)
+  server.on('upgrade', (req, socket) => {
+    const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+
+    if (tunnel.isExternalRequest(req) && !tunnel.isAuthenticated(req, parsedUrl)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const mseMatch = parsedUrl.pathname.match(/^\/ws\/mse\/(tv\d+|mirror)$/);
+    if (mseMatch) {
+      mseBridge.handleUpgrade(req, socket, mseMatch[1]);
+      return;
+    }
+
+    const inputMatch = parsedUrl.pathname.match(/^\/ws\/input\/(tv\d+|wall|mirror)$/);
+    if (inputMatch) {
+      const sessionId = parsedUrl.searchParams.get('sessionId');
+      const isSpecial = parsedUrl.searchParams.get('special') === '1' || inputMatch[1] === 'wall';
+      inputBridge.handleUpgrade(req, socket, inputMatch[1], sessionId, isSpecial);
+      return;
+    }
+
+    if (parsedUrl.pathname === '/ws/presence') {
+      tvCaster.handlePresenceUpgrade(req, socket, {
+        sessionId: parsedUrl.searchParams.get('sessionId'),
+        deviceLabel: parsedUrl.searchParams.get('device') || 'TV Browser',
+        clientIp: getClientIp(req),
+      });
+      return;
+    }
+
+    socket.destroy();
+  });
+
+  server.on('error', (err) => {
+    console.error(`HTTP Server error on port ${settings.httpPort}:`, err.message);
+    process.exit(1);
+  });
+
+  server.listen(settings.httpPort, '0.0.0.0', async () => {
+    mdns.start();
+    const addrs = getLanAddresses().filter((a) => !a.isVirtual);
+    const ip = getPrimaryLanIp();
+    console.log('');
+    console.log(`  TV / Mobile Browser URL : http://${ip}:${settings.httpPort}`);
+    console.log(`  Short mDNS URL (LAN)    : http://tv.local:${settings.httpPort}  (or http://tv.local)`);
+    if (addrs.length > 1) {
+      console.log('  All LAN / Hotspot URLs  :');
+      addrs.forEach((a) => console.log(`    • [${a.interface}] http://${a.address}:${settings.httpPort}`));
+    }
+    console.log(`  PC Admin Panel          : http://localhost:${settings.httpPort}/admin`);
+    if (startHotspotOnBoot) {
+      console.log('  Starting PC Offline Wi-Fi Hotspot (Wi-Fi Direct SoftAP, 0 Internet)...');
+      const hst = await hotspot.start();
+      if (hst.status === 'running') {
+        manager.setHotspotActive(true);
+        console.log(`  PC Offline Wi-Fi SSID   : ${hst.ssid}`);
+        console.log(`  PC Offline Wi-Fi Pass   : ${hst.password}`);
+        console.log(`  Hotspot Browser URL     : ${hst.url}  (or http://tv.local)`);
+      } else {
+        console.warn(`  Offline Hotspot Warning : ${hst.error || 'Could not start Wi-Fi Direct SoftAP'}`);
+      }
+    }
+    if (startTunnelOnBoot) {
+      console.log('  Starting Cloudflare Tunnel (Online Backup)...');
+      const tst = await tunnel.start();
+      if (tst.url) {
+        manager.setTunnelActive(true);
+        console.log(`  Online Backup URL       : ${tst.url}`);
+        console.log(`  Online Access PIN       : ${tst.pin} (Admin blocked externally)`);
+      } else {
+        console.warn(`  Online Tunnel Warning   : ${tst.error || 'Still connecting... check Admin panel'}`);
+      }
+    }
+    console.log('');
+    console.log('Press Ctrl+C to stop.');
+  });
+
+  let shuttingDown = false;
+  const shutdown = (reason = 'SIGNAL') => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\nShutting down LAN Extend TV Server (${reason})...`);
+    mdns.stop();
+    hotspot.stop();
+    tunnel.stop();
+    tvCaster.stopAll();
+    inputBridge.stop();
+    mseBridge.stopAll();
+    manager.stopAll();
+
+    if (settings.autoCleanupVddOnExit !== false && (runtimeMode !== 'duplicate' || cachedVddStatus.deviceStatus === 'Started')) {
+      console.log('Rescuing windows back to primary monitor and removing virtual displays...');
+      const clean = vdd.cleanupOnExitSync();
+      console.log(`Cleanup done: rescued ${clean.rescued} window(s), virtual displays cleared=${clean.ok}`);
+    }
+
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1200);
+  };
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGHUP', () => shutdown('SIGHUP'));
+  process.on('SIGBREAK', () => shutdown('SIGBREAK'));
+
+  // Never crash the entire streaming server on transient Wi-Fi socket disconnects (ECONNRESET/EPIPE)
+  process.on('uncaughtException', (err) => {
+    console.warn('[Server Warning] Uncaught exception:', err && err.message ? err.message : err);
+  });
+  process.on('unhandledRejection', (reason) => {
+    console.warn('[Server Warning] Unhandled rejection:', reason && reason.message ? reason.message : reason);
+  });
+}
+
+main().catch((err) => {
+  console.error('Fatal startup error:', err);
+  process.exit(1);
+});

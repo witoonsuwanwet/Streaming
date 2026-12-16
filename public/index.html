@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>LAN Extend — เลือกหน้าจอ</title>
+  <link rel="stylesheet" href="/tv.css?v=12">
+</head>
+<body>
+  <!-- Minimal Studio Screen Selection -->
+  <div id="menu-view" class="menu-view">
+    <header class="menu-header">
+      <div class="brand-row">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="2" y="4" width="20" height="14" rx="2"/>
+            <path d="M8 21h8M12 18v3"/>
+          </svg>
+        </div>
+        <div>
+          <h1>LAN Extend</h1>
+          <p class="subtitle">เลือกหน้าจอที่ต้องการเชื่อมต่อ</p>
+        </div>
+      </div>
+
+      <div class="header-right">
+        <a href="/wall" class="small-btn ghost-btn" tabindex="0">รวมทุกจอ</a>
+        <button id="btn-toggle-live" class="small-btn ghost-btn" tabindex="0">พรีวิว: ภาพไว</button>
+        <button id="btn-auto-free" class="small-btn primary-btn" tabindex="0">เปิดจอว่างอัตโนมัติ</button>
+        <div class="mode-badge mono" id="host-info">กำลังเชื่อมต่อ...</div>
+      </div>
+    </header>
+
+    <main class="screen-grid" id="screen-grid"></main>
+
+    <footer class="menu-footer">
+      <div class="pref-row">
+        <span>โหมดถอดรหัส</span>
+        <button id="btn-pref-mode" class="small-btn ghost-btn" tabindex="0">อัตโนมัติ (WebRTC → MSE)</button>
+      </div>
+      <div class="hint mono" id="session-badge">Offline LAN</div>
+    </footer>
+  </div>
+
+  <div id="menu-toast" class="menu-toast hidden"></div>
+
+  <!-- Full-Viewport Interactive Player -->
+  <div id="player-view" class="player-view hidden">
+    <video id="video" autoplay playsinline></video>
+
+    <div id="status-overlay" class="status-overlay">
+      <div class="spinner"></div>
+      <div id="status-text">กำลังเชื่อมต่อสัญญาณภาพ...</div>
+      <div id="status-sub" class="status-sub"></div>
+    </div>
+
+    <div id="stats-box" class="stats-box mono hidden"></div>
+
+    <!-- Minimal Corner Controls (Click stream screen to toggle) -->
+    <div id="corner-pill" class="corner-pill pill-hidden">
+      <button id="btn-ctrl-pill" class="pill-icon-btn" title="เปิด/ปิดการควบคุมเมาส์และคีย์บอร์ด">ควบคุม: ปิด</button>
+      <button id="btn-kbd" class="pill-icon-btn" title="พิมพ์ข้อความ">พิมพ์</button>
+      <button id="btn-fs-pill" class="pill-icon-btn" title="เข้า/ออกโหมดเต็มจอ">เต็มจอ</button>
+      <button id="btn-menu-pill" class="pill-icon-btn" title="เปิดเมนู">เมนู</button>
+    </div>
+
+    <!-- Compact Keyboard Drawer -->
+    <div id="kbd-drawer" class="kbd-drawer hidden">
+      <div class="kbd-input-row">
+        <input id="kbd-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="พิมพ์ข้อความภาษาไทยหรืออังกฤษ แล้วกดส่งหรือ Enter...">
+        <button id="btn-kbd-send" class="hud-btn primary-btn">ส่ง</button>
+        <button id="btn-kbd-close" class="hud-btn">ปิด</button>
+      </div>
+      <div class="kbd-keys-row">
+        <button class="key-chip" data-key="Enter">Enter</button>
+        <button class="key-chip" data-key="Backspace">Backspace</button>
+        <button class="key-chip" data-key="Tab">Tab</button>
+        <button class="key-chip" data-key="Escape">Esc</button>
+        <button class="key-chip" data-key="ArrowUp">↑</button>
+        <button class="key-chip" data-key="ArrowDown">↓</button>
+        <button class="key-chip" data-key="ArrowLeft">←</button>
+        <button class="key-chip" data-key="ArrowRight">→</button>
+        <button class="key-chip" data-combo="ctrl+c">Ctrl+C</button>
+        <button class="key-chip" data-combo="ctrl+v">Ctrl+V</button>
+        <button class="key-chip" data-combo="ctrl+a">Ctrl+A</button>
+        <button class="key-chip" data-combo="ctrl+z">Ctrl+Z</button>
+        <button class="key-chip" id="btn-rclick-mode">คลิกขวาถัดไป: ปิด</button>
+      </div>
+    </div>
+
+    <!-- Floating Control HUD -->
+    <div id="hud" class="hud hidden">
+      <div class="hud-left">
+        <span id="hud-label" class="hud-title">TV 1</span>
+        <span id="hud-engine" class="hud-tag mono">WebRTC</span>
+        <span id="hud-input-state" class="hud-tag">โหมดดูอย่างเดียว</span>
+      </div>
+      <div class="hud-actions">
+        <div id="hud-screen-jumps" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+        <button id="btn-toggle-control" class="hud-btn">เริ่มควบคุมจอ</button>
+        <button id="btn-switch-engine" class="hud-btn">สลับโหมด</button>
+        <button id="btn-fit" class="hud-btn">พอดีจอ</button>
+        <button id="btn-stats" class="hud-btn">สถิติ</button>
+        <button id="btn-back" class="hud-btn danger">หน้ารวมจอ</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/tv.js?v=18"></script>
+</body>
+</html>

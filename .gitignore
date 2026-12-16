@@ -1,0 +1,21 @@
+# Downloaded third-party binaries & compiled Go helpers
+# Run scripts/download-deps.ps1 and scripts/build-tools.ps1 to regenerate
+bin/
+dist/
+
+# Isolated per-screen browser profiles & runtime caches
+data/
+config/_thumbs/
+config/_test_mtx.yml
+config/mediamtx.generated.yml
+
+# Local self-signed certificates, keys, and temp backups
+*.crt
+*.key
+*.exe~
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/

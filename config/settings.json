@@ -1,0 +1,69 @@
+{
+  "httpPort": 8090,
+  "rtspPort": 8554,
+  "webrtcHttpPort": 8889,
+  "webrtcMediaPort": 8189,
+  "encoder": "auto",
+  "h264Profile": "baseline",
+  "autoQuality": true,
+  "onDemandEncoding": true,
+  "networkMode": "auto",
+  "audioEnabled": true,
+  "audioDevice": "default",
+  "muteHostSpeaker": true,
+  "autoSyncVdd": true,
+  "autoCleanupVddOnExit": true,
+  "startupVirtualCount": 3,
+  "screens": [
+    {
+      "id": "tv1",
+      "name": "TV 1",
+      "enabled": true,
+      "displayIndex": 1,
+      "captureMode": "auto",
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "bitrateKbps": 5000
+    },
+    {
+      "id": "tv2",
+      "name": "TV 2",
+      "enabled": true,
+      "displayIndex": 2,
+      "captureMode": "auto",
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "bitrateKbps": 5000
+    },
+    {
+      "id": "tv3",
+      "name": "TV 3",
+      "enabled": true,
+      "displayIndex": 3,
+      "captureMode": "auto",
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "bitrateKbps": 5000
+    }
+  ],
+  "duplicate": {
+    "enabled": true,
+    "name": "Duplicate (แชร์จอเดียวกัน)",
+    "displayIndex": 0,
+    "captureMode": "auto",
+    "width": 1920,
+    "height": 1080,
+    "fps": 60,
+    "bitrateKbps": 6000,
+    "allowControl": false,
+    "audioMode": "system"
+  },
+  "hotspot": {
+    "ssid": "LAN-Extend-TV",
+    "password": "12345678",
+    "captivePopup": true
+  }
+}

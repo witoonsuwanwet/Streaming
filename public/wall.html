@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>LAN Extend — รวมทุกจอ</title>
+  <link rel="stylesheet" href="/wall.css?v=3">
+</head>
+<body>
+  <header class="wall-bar">
+    <div class="bar-left">
+      <span class="brand">LAN Extend</span>
+      <span class="sep">/</span>
+      <span class="brand-sub">รวมทุกจอ</span>
+      <span id="wall-info" class="tag mono">กำลังโหลด...</span>
+      <div id="wall-focus-chips" class="focus-chips"></div>
+    </div>
+    <div class="bar-actions">
+      <div class="zoom-group" title="ซูม (หรือกด Ctrl + ลูกกลิ้งเมาส์)">
+        <button id="btn-zoom-out" class="wbtn sm">−</button>
+        <button id="btn-zoom-reset" class="wbtn sm mono">100%</button>
+        <button id="btn-zoom-in" class="wbtn sm">+</button>
+      </div>
+      <button id="btn-wall-ctrl" class="wbtn">ลากข้ามจอ: ปิด</button>
+      <button id="btn-wall-kbd" class="wbtn">พิมพ์</button>
+      <button id="btn-wall-audio" class="wbtn">เสียง: ปิด</button>
+      <button id="btn-wall-fs" class="wbtn">เต็มจอ</button>
+      <a href="/admin" class="wbtn ghost">Admin</a>
+      <a href="/" class="wbtn ghost">หน้าเลือกจอ</a>
+    </div>
+  </header>
+
+  <main id="wall-viewport" class="wall-viewport">
+    <div id="wall-stage" class="wall-stage">
+      <div id="wall-canvas" class="wall-canvas"></div>
+    </div>
+    <div id="wall-empty" class="wall-empty hidden">
+      ยังไม่มีจอที่กำลังสตรีมอยู่ — เปิดสตรีมในหน้า <a href="/admin">/admin</a> ก่อน
+    </div>
+  </main>
+
+  <div id="wall-kbd" class="kbd-bar hidden">
+    <input id="wall-kbd-input" type="text" autocomplete="off" placeholder="พิมพ์ข้อความไทยหรืออังกฤษ แล้วกด Enter...">
+    <button id="btn-wall-send" class="wbtn primary">ส่ง</button>
+    <button id="btn-wall-rclick" class="wbtn">คลิกขวาถัดไป: ปิด</button>
+    <button id="btn-wall-kbd-close" class="wbtn ghost">ปิด</button>
+  </div>
+
+  <div id="wall-toast" class="toast hidden"></div>
+  <audio id="wall-audio" autoplay playsinline></audio>
+
+  <script src="/wall.js?v=3"></script>
+</body>
+</html>

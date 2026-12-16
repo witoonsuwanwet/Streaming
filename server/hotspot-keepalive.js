@@ -1,0 +1,587 @@
+'use strict';
+
+const dgram = require('dgram');
+const fs = require('fs');
+const http = require('http');
+const net = require('net');
+const os = require('os');
+const path = require('path');
+const { execFile } = require('child_process');
+
+/**
+ * Offline Wi-Fi Smart Captive Portal + Connectivity Responder (bound ONLY to SoftAP IP e.g. 192.168.137.1).
+ *
+ * Key engineering fixes:
+ * 1. Auto-Bind Retry Loop: Windows Wi-Fi Direct SoftAP does NOT assign 192.168.137.1 to the virtual adapter
+ *    until AFTER the first client connects (or a few seconds after Start). Instead of failing permanently
+ *    with EADDRNOTAVAIL, we watch os.networkInterfaces() every 1.5s and bind DNS:53, HTTP:80, and HTTPS:443
+ *    the instant 192.168.137.1 appears!
+ * 2. Windows ICS (SharedAccess) Port 53 Fallback: If Windows ICS DNS Proxy already owns 192.168.137.1:53
+ *    (EADDRINUSE), we inject ONLY 6 tagged captive/short domains (# LAN-Extend-TV-Hotspot) into Windows hosts
+ *    so Windows ICS DNS Proxy resolves them directly to 192.168.137.1 -> our Port 80 responder, and cleanly
+ *    remove those exact lines on stop() / exit!
+ * 3. Fast TCP:443 Reject: Android 10+ sends an HTTPS probe alongside HTTP /generate_204. Closing TCP:443 in
+ *    <1ms prevents Android from hanging 20s waiting on TLS timeout before popping up Captive Portal.
+ * 4. Smart 2-Probe + 8s Safety Net: When captivePopup is ON, phones pop up the LAN Extend Portal on probe #1;
+ *    devices that ignore Captive Portals (like Android TV) auto-validate after 2 probes or 8s (or the instant
+ *    they open :8090 / tv.lan) and receive 204 No Content forever so Android NEVER disconnects them!
+ */
+const CONNECTIVITY_DOMAINS = [
+  'connectivitycheck.gstatic.com',
+  'connectivitycheck.android.com',
+  'clients3.google.com',
+  'clients1.google.com',
+  'www.gstatic.com',
+  'captive.apple.com',
+  'www.apple.com',
+  'www.msftconnecttest.com',
+  'www.msftncsi.com',
+  'detectportal.firefox.com',
+  'nmcheck.gnome.org',
+  'networkcheck.kde.org',
+  'connectivity.samsung.com',
+  'd3nos8xcj2r5gj.cloudfront.net',
+  'tv.lan',
+  'stream.lan',
+  'lan.tv',
+];
+
+// Minimal, browser-safe domains for Windows ICS hosts fallback (NEVER touches www.google.com / www.apple.com / msft!)
+const ICS_HOSTS_DOMAINS = [
+  'connectivitycheck.gstatic.com',
+  'connectivitycheck.android.com',
+  'clients3.google.com',
+  'captive.apple.com',
+  'tv.lan',
+  'lan.tv',
+];
+const HOSTS_TAG = '# LAN-Extend-TV-Hotspot';
+
+function getDefaultHostsPath() {
+  const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+  return path.join(sysRoot, 'System32', 'drivers', 'etc', 'hosts');
+}
+
+function hasLocalIpv4(targetIp) {
+  if (!targetIp) return false;
+  if (targetIp === '127.0.0.1') return true;
+  const ifaces = os.networkInterfaces();
+  for (const addrs of Object.values(ifaces)) {
+    if (!addrs) continue;
+    for (const a of addrs) {
+      if (a.family === 'IPv4' && a.address === targetIp) return true;
+    }
+  }
+  return false;
+}
+
+function parseDnsQuestion(msg) {
+  if (msg.length < 12) return null;
+  let off = 12;
+  const labels = [];
+  while (off < msg.length) {
+    const len = msg[off++];
+    if (len === 0) break;
+    if ((len & 0xc0) !== 0 || off + len > msg.length) return null;
+    labels.push(msg.subarray(off, off + len).toString('ascii'));
+    off += len;
+  }
+  if (off + 4 > msg.length) return null;
+  const qtype = msg.readUInt16BE(off);
+  const qclass = msg.readUInt16BE(off + 2);
+  const qEnd = off + 4;
+  return { name: labels.join('.').toLowerCase(), qtype, qclass, qEnd };
+}
+
+function ipToBuf(ip) {
+  const parts = String(ip).split('.').map((n) => Number(n) & 255);
+  return Buffer.from(parts.length === 4 ? parts : [192, 168, 137, 1]);
+}
+
+function buildDnsResponse(reqMsg, q, answerIp) {
+  const question = reqMsg.subarray(12, q.qEnd);
+  const id = reqMsg.subarray(0, 2);
+
+  const isA = q.qtype === 1 && q.qclass === 1;
+  const header = Buffer.alloc(12);
+  id.copy(header, 0);
+  header.writeUInt16BE(0x8180, 2); // QR=1, RD=1, RA=1, NOERROR
+  header.writeUInt16BE(1, 4);      // QDCOUNT = 1
+  header.writeUInt16BE(isA ? 1 : 0, 6);
+  header.writeUInt16BE(0, 8);
+  header.writeUInt16BE(0, 10);
+
+  if (!isA) {
+    return Buffer.concat([header, question]);
+  }
+
+  const answer = Buffer.alloc(16);
+  answer.writeUInt16BE(0xc00c, 0);
+  answer.writeUInt16BE(1, 2);
+  answer.writeUInt16BE(1, 4);
+  answer.writeUInt32BE(20, 6);
+  answer.writeUInt16BE(4, 10);
+  ipToBuf(answerIp).copy(answer, 12);
+  return Buffer.concat([header, question, answer]);
+}
+
+function getReqIp(req) {
+  const raw = (req.socket && req.socket.remoteAddress) || '';
+  return raw.replace(/^::ffff:/, '');
+}
+
+class HotspotKeepAlive {
+  constructor({
+    appPort = 8090,
+    dnsPort = 53,
+    httpPort = 80,
+    httpsPort = 443,
+    captivePopup = true,
+    popupWindowMs = 8000,
+    maxPopupProbes = 2,
+    hostsFilePath = null,
+    bindPollMs = 1500,
+  } = {}) {
+    this.appPort = appPort;
+    this.dnsPort = dnsPort;
+    this.httpPort = httpPort;
+    this.httpsPort = httpsPort;
+    this.captivePopup = captivePopup !== false;
+    this.popupWindowMs = popupWindowMs;
+    this.maxPopupProbes = maxPopupProbes;
+    this.hostsFilePath = hostsFilePath || getDefaultHostsPath();
+    this.bindPollMs = bindPollMs;
+
+    this.bindIp = null;
+    this.running = false;
+    this.bindTimer = null;
+
+    this.dnsSock = null;
+    this.httpSrv = null;
+    this.httpsSrv = null;
+
+    this.dnsActive = false;
+    this.dnsMode = 'stopped'; // 'stopped' | 'waiting' | 'udp53' | 'ics-hosts' | 'error'
+    this.dnsError = null;
+    this.httpActive = false;
+    this.httpError = null;
+    this.httpsRejectActive = false;
+    this.hostsInjected = false;
+    this.waitingForIp = false;
+
+    this.clients = new Map(); // ip -> { firstSeenAt, lastSeenAt, probes, validated }
+  }
+
+  setCaptivePopup(enabled) {
+    this.captivePopup = Boolean(enabled);
+    if (!this.captivePopup) {
+      // Immediately validate all tracked clients when switching to silent 204 mode
+      for (const st of this.clients.values()) {
+        st.validated = true;
+      }
+    }
+  }
+
+  markClientValidated(ip) {
+    if (!ip) return;
+    const clean = String(ip).replace(/^::ffff:/, '');
+    const cur = this.clients.get(clean) || {
+      firstSeenAt: Date.now(),
+      lastSeenAt: Date.now(),
+      probes: this.maxPopupProbes,
+      validated: true,
+    };
+    cur.validated = true;
+    cur.lastSeenAt = Date.now();
+    this.clients.set(clean, cur);
+  }
+
+  _shouldTriggerPortal(ip) {
+    if (!this.captivePopup || !ip) return false;
+    const now = Date.now();
+    let st = this.clients.get(ip);
+    // Reset stale entry after 15 minutes so a reconnecting device can see the popup again
+    if (st && now - (st.lastSeenAt || st.firstSeenAt) > 15 * 60 * 1000) {
+      st = null;
+    }
+    if (!st) {
+      st = { firstSeenAt: now, lastSeenAt: now, probes: 0, validated: false };
+      this.clients.set(ip, st);
+    } else {
+      st.lastSeenAt = now;
+    }
+    if (st.validated) return false;
+
+    // Safety net: serve 302 on at most maxPopupProbes (default 2) within popupWindowMs (default 8s).
+    // Phones open Captive Portal immediately on probe #1; Android TVs that ignore portals auto-validate!
+    if (st.probes >= this.maxPopupProbes || now - st.firstSeenAt > this.popupWindowMs) {
+      st.validated = true;
+      return false;
+    }
+    st.probes++;
+    return true;
+  }
+
+  applyHostsFallback(targetIp, flushDns = true) {
+    try {
+      let existing = '';
+      if (fs.existsSync(this.hostsFilePath)) {
+        existing = fs.readFileSync(this.hostsFilePath, 'utf8');
+      }
+      const keptLines = existing
+        .split(/\r?\n/)
+        .filter((line) => !line.includes(HOSTS_TAG));
+      while (keptLines.length > 0 && keptLines[keptLines.length - 1] === '') {
+        keptLines.pop();
+      }
+      const added = ICS_HOSTS_DOMAINS.map((d) => `${targetIp} ${d} ${HOSTS_TAG}`);
+      const next = [...keptLines, '', ...added, ''].join('\r\n');
+      fs.writeFileSync(this.hostsFilePath, next, 'utf8');
+      this.hostsInjected = true;
+      if (flushDns && process.platform === 'win32') {
+        execFile('ipconfig.exe', ['/flushdns'], { windowsHide: true, timeout: 4000 }, () => {});
+      }
+      return true;
+    } catch (e) {
+      this.dnsError = `hosts fallback failed: ${e.message}`;
+      return false;
+    }
+  }
+
+  cleanupHostsFallback(flushDns = true) {
+    try {
+      if (!fs.existsSync(this.hostsFilePath)) {
+        this.hostsInjected = false;
+        return;
+      }
+      const existing = fs.readFileSync(this.hostsFilePath, 'utf8');
+      if (!existing.includes(HOSTS_TAG)) {
+        this.hostsInjected = false;
+        return;
+      }
+      const cleaned = existing
+        .split(/\r?\n/)
+        .filter((line) => !line.includes(HOSTS_TAG));
+      while (cleaned.length > 0 && cleaned[cleaned.length - 1] === '') {
+        cleaned.pop();
+      }
+      fs.writeFileSync(this.hostsFilePath, cleaned.join('\r\n') + '\r\n', 'utf8');
+      this.hostsInjected = false;
+      if (flushDns && process.platform === 'win32') {
+        execFile('ipconfig.exe', ['/flushdns'], { windowsHide: true, timeout: 4000 }, () => {});
+      }
+    } catch {}
+  }
+
+  _renderPortalHtml() {
+    const baseUrl = `http://${this.bindIp}:${this.appPort}`;
+    return `<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LAN Extend TV — เชื่อมต่อแล้ว</title>
+  <style>
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{min-height:100vh;display:flex;align-items:center;justify-content:center;background:#09090b;color:#fafafa;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;padding:20px}
+    .card{width:100%;max-width:400px;background:#111114;border:1px solid #27272a;border-radius:14px;padding:26px 22px;text-align:center}
+    .badge{display:inline-block;padding:4px 10px;border-radius:999px;font-size:11.5px;background:rgba(34,197,94,.14);border:1px solid rgba(34,197,94,.4);color:#86efac;margin-bottom:12px}
+    h1{font-size:19px;font-weight:600;margin-bottom:6px}
+    p{font-size:13px;color:#a1a1aa;line-height:1.5;margin-bottom:18px}
+    .btn{display:block;width:100%;padding:12px 14px;border-radius:10px;font-size:14px;font-weight:600;text-decoration:none;border:1px solid #3f3f46;color:#fafafa;background:#18181b;margin-bottom:10px;cursor:pointer}
+    .btn.primary{background:#fafafa;color:#09090b;border-color:#fafafa}
+    .btn:hover{opacity:.92}
+    .url-box{margin-top:14px;padding:10px;background:#09090b;border:1px solid #27272a;border-radius:8px;font-family:ui-monospace,Consolas,monospace;font-size:13px;color:#d4d4d8;user-select:all}
+    .note{margin-top:10px;font-size:11.5px;color:#71717a;line-height:1.45}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">เชื่อมต่อ Wi-Fi LAN-Extend-TV แล้ว</div>
+    <h1>LAN Extend TV</h1>
+    <p>เลือกเปิดหน้าจอสตรีมได้ทันทีโดยไม่ต้องพิมพ์ IP</p>
+    <a class="btn primary" href="/portal/confirm?next=/">เปิดหน้าเลือกจอ (TV 1–3 / Duplicate)</a>
+    <a class="btn" href="/portal/confirm?next=/mirror">เปิดโหมด Duplicate ทันที</a>
+    <div class="url-box">${baseUrl}</div>
+    <div class="note">หากหน้าต่างนี้ไม่รองรับภาพเต็มจอ กดปุ่มด้านบนเพื่อยืนยัน Wi-Fi แล้วเปิด <strong>http://tv.local</strong> หรือ <strong>${baseUrl}</strong> ใน Chrome / Safari / TV Bro ได้เลย</div>
+  </div>
+</body>
+</html>`;
+  }
+
+  _bindDns(bindIp) {
+    if (this.dnsSock || this.dnsActive) return;
+    try {
+      const sock = dgram.createSocket('udp4');
+      this.dnsSock = sock;
+      sock.on('error', (err) => {
+        try { sock.close(); } catch {}
+        if (this.dnsSock === sock) this.dnsSock = null;
+        this.dnsActive = false;
+
+        // If Windows ICS (SharedAccess) already holds UDP 53 on 192.168.137.1, automatically activate ICS hosts fallback!
+        if (
+          err &&
+          err.code === 'EADDRINUSE' &&
+          this.dnsPort === 53 &&
+          bindIp !== '127.0.0.1' &&
+          process.platform === 'win32'
+        ) {
+          if (this.applyHostsFallback(bindIp, true)) {
+            this.dnsActive = true;
+            this.dnsMode = 'ics-hosts';
+            this.dnsError = null;
+            return;
+          }
+        }
+        this.dnsMode = err && err.code === 'EADDRNOTAVAIL' ? 'waiting' : 'error';
+        this.dnsError = err ? `${err.code || 'ERR'}: ${err.message}` : 'DNS bind failed';
+      });
+      sock.on('message', (msg, rinfo) => {
+        const q = parseDnsQuestion(msg);
+        if (!q) return;
+        const matched = CONNECTIVITY_DOMAINS.some(
+          (d) => q.name === d || q.name.endsWith('.' + d)
+        );
+        if (matched || q.name.endsWith('.lan') || q.name.endsWith('.local')) {
+          const resp = buildDnsResponse(msg, q, this.bindIp);
+          sock.send(resp, rinfo.port, rinfo.address, () => {});
+        } else {
+          // Pure-offline hotspot: resolve locally immediately so Android never stalls waiting for DNS timeout
+          const resp = buildDnsResponse(msg, q, this.bindIp);
+          sock.send(resp, rinfo.port, rinfo.address, () => {});
+        }
+      });
+      sock.bind(this.dnsPort, bindIp, () => {
+        if (this.dnsSock !== sock) return;
+        this.dnsActive = true;
+        this.dnsMode = 'udp53';
+        this.dnsError = null;
+      });
+    } catch (e) {
+      this.dnsActive = false;
+      this.dnsMode = 'error';
+      this.dnsError = e.message;
+    }
+  }
+
+  _bindHttp(bindIp) {
+    if (this.httpSrv || this.httpActive) return;
+    try {
+      const srv = http.createServer((req, res) => {
+        const parsed = new URL(req.url || '/', `http://${this.bindIp}`);
+        const urlPath = parsed.pathname.toLowerCase();
+        const host = String((req.headers && req.headers.host) || '').toLowerCase();
+        const clientIp = getReqIp(req);
+
+        // Portal confirmation endpoint: immediately validates Wi-Fi for this device and jumps to :8090
+        if (urlPath === '/portal/confirm') {
+          this.markClientValidated(clientIp);
+          const next = parsed.searchParams.get('next') || '/';
+          const safeNext = next.startsWith('/') ? next : '/';
+          res.writeHead(302, {
+            'Cache-Control': 'no-store',
+            Location: `http://${this.bindIp}:${this.appPort}${safeNext}`,
+          });
+          res.end();
+          return;
+        }
+
+        // Captive Portal landing page
+        if (urlPath === '/portal') {
+          const html = this._renderPortalHtml();
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Content-Length': Buffer.byteLength(html),
+          });
+          res.end(html);
+          return;
+        }
+
+        // Android / Android TV / ChromeOS connectivity checks
+        const isAndroidCheck =
+          urlPath === '/generate_204' ||
+          urlPath === '/gen_204' ||
+          urlPath === '/check_network_status.txt' ||
+          urlPath === '/mobile/status.php' ||
+          host.includes('connectivitycheck') ||
+          host.includes('clients3.google') ||
+          host.includes('clients1.google');
+
+        if (isAndroidCheck) {
+          if (this._shouldTriggerPortal(clientIp)) {
+            res.writeHead(302, {
+              'Cache-Control': 'no-store',
+              Location: `http://${this.bindIp}/portal`,
+            });
+            res.end();
+            return;
+          }
+          res.writeHead(204, { 'Cache-Control': 'no-store' });
+          res.end();
+          return;
+        }
+
+        // Apple iOS / macOS connectivity check
+        const isAppleCheck =
+          urlPath === '/hotspot-detect.html' ||
+          urlPath === '/library/test/success.html' ||
+          host.includes('captive.apple.com');
+
+        if (isAppleCheck) {
+          if (this._shouldTriggerPortal(clientIp)) {
+            const html = this._renderPortalHtml();
+            res.writeHead(200, {
+              'Content-Type': 'text/html; charset=utf-8',
+              'Cache-Control': 'no-store',
+              'Content-Length': Buffer.byteLength(html),
+            });
+            res.end(html);
+            return;
+          }
+          const body = '<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>';
+          res.writeHead(200, { 'Content-Type': 'text/html', 'Content-Length': Buffer.byteLength(body) });
+          res.end(body);
+          return;
+        }
+
+        // Windows NCSI & Firefox checks -> always pass cleanly
+        if (urlPath === '/connecttest.txt' || host.includes('msftconnecttest')) {
+          const body = 'Microsoft Connect Test';
+          res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(body) });
+          res.end(body);
+          return;
+        }
+        if (urlPath === '/ncsi.txt' || host.includes('msftncsi')) {
+          const body = 'Microsoft NCSI';
+          res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(body) });
+          res.end(body);
+          return;
+        }
+        if (urlPath === '/canonical.html' || urlPath === '/success.txt' || host.includes('detectportal.firefox')) {
+          const body = 'success\n';
+          res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(body) });
+          res.end(body);
+          return;
+        }
+
+        // Direct browser visit to http://192.168.137.1 or http://tv.lan -> validate & redirect to :8090!
+        this.markClientValidated(clientIp);
+        res.writeHead(302, { Location: `http://${this.bindIp}:${this.appPort}${req.url || '/'}` });
+        res.end();
+      });
+
+      this.httpSrv = srv;
+      srv.on('error', (err) => {
+        this.httpActive = false;
+        this.httpError = err ? `${err.code || 'ERR'}: ${err.message}` : 'HTTP bind failed';
+        if (this.httpSrv === srv) this.httpSrv = null;
+      });
+      srv.listen(this.httpPort, bindIp, () => {
+        if (this.httpSrv !== srv) return;
+        this.httpActive = true;
+        this.httpError = null;
+      });
+    } catch (e) {
+      this.httpActive = false;
+      this.httpError = e.message;
+    }
+  }
+
+  _bindHttpsFastReject(bindIp) {
+    if (!this.httpsPort || this.httpsSrv || this.httpsRejectActive) return;
+    try {
+      const srv = net.createServer((socket) => {
+        // Immediately close/reset incoming HTTPS connectivity probe so Android does NOT hang 20s waiting on TLS!
+        try { socket.destroy(); } catch {}
+      });
+      this.httpsSrv = srv;
+      srv.on('error', () => {
+        this.httpsRejectActive = false;
+        if (this.httpsSrv === srv) this.httpsSrv = null;
+      });
+      srv.listen(this.httpsPort, bindIp, () => {
+        if (this.httpsSrv !== srv) return;
+        this.httpsRejectActive = true;
+      });
+    } catch {
+      this.httpsRejectActive = false;
+    }
+  }
+
+  _ensureServersBound() {
+    if (!this.running || !this.bindIp) return;
+    if (!hasLocalIpv4(this.bindIp)) {
+      // SoftAP adapter hasn't received 192.168.137.1 yet (Windows assigns it once a client connects)
+      this.waitingForIp = true;
+      if (!this.dnsActive) this.dnsMode = 'waiting';
+      return;
+    }
+    this.waitingForIp = false;
+    this._bindDns(this.bindIp);
+    this._bindHttp(this.bindIp);
+    this._bindHttpsFastReject(this.bindIp);
+  }
+
+  start(bindIp) {
+    this.stop();
+    if (!bindIp) return;
+    this.bindIp = bindIp;
+    this.running = true;
+    this.clients.clear();
+    this.dnsError = null;
+    this.httpError = null;
+
+    this._ensureServersBound();
+    this.bindTimer = setInterval(() => this._ensureServersBound(), this.bindPollMs);
+  }
+
+  stop() {
+    this.running = false;
+    clearInterval(this.bindTimer);
+    this.bindTimer = null;
+
+    this.dnsActive = false;
+    this.dnsMode = 'stopped';
+    this.dnsError = null;
+    this.httpActive = false;
+    this.httpError = null;
+    this.httpsRejectActive = false;
+    this.waitingForIp = false;
+    this.clients.clear();
+
+    if (this.dnsSock) {
+      try { this.dnsSock.close(); } catch {}
+      this.dnsSock = null;
+    }
+    if (this.httpSrv) {
+      try { this.httpSrv.close(); } catch {}
+      this.httpSrv = null;
+    }
+    if (this.httpsSrv) {
+      try { this.httpsSrv.close(); } catch {}
+      this.httpsSrv = null;
+    }
+    if (this.hostsInjected) {
+      this.cleanupHostsFallback(true);
+    }
+    this.bindIp = null;
+  }
+
+  getStatus() {
+    return {
+      bindIp: this.bindIp,
+      waitingForIp: this.waitingForIp,
+      dnsActive: this.dnsActive,
+      dnsMode: this.dnsMode,
+      dnsError: this.dnsError,
+      httpActive: this.httpActive,
+      httpError: this.httpError,
+      httpsRejectActive: this.httpsRejectActive,
+      captivePopup: this.captivePopup,
+    };
+  }
+}
+
+module.exports = HotspotKeepAlive;

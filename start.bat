@@ -1,0 +1,106 @@
+@echo off
+title LAN Extend TV Server (Offline LAN + PC Hotspot + Online Backup)
+cd /d "%~dp0"
+
+:: Request Administrator privileges so pnputil (VDD) and Windows Firewall work automatically
+net session >nul 2>&1
+if %errorlevel% neq 0 (
+    echo Requesting Administrator privileges...
+    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -WorkingDirectory '%~dp0' -Verb RunAs"
+    exit /b
+)
+
+:: Prefer bundled portable bin\node.exe so target PCs do NOT need Node.js installed
+if exist "%~dp0bin\node.exe" (
+    set "NODE_BIN=%~dp0bin\node.exe"
+) else (
+    set "NODE_BIN=node"
+)
+
+:: Auto-open Windows Firewall ports on first run (silent, <50ms)
+netsh advfirewall firewall show rule name="LAN Extend TV - Web (TCP 8090)" >nul 2>&1
+if %errorlevel% neq 0 (
+    netsh advfirewall firewall add rule name="LAN Extend TV - Web (TCP 8090)" dir=in action=allow protocol=TCP localport=8090 profile=any >nul 2>&1
+    netsh advfirewall firewall add rule name="LAN Extend TV - WebRTC (UDP 8189)" dir=in action=allow protocol=UDP localport=8189 profile=any >nul 2>&1
+    netsh advfirewall firewall add rule name="LAN Extend TV - WebRTC (TCP 8189)" dir=in action=allow protocol=TCP localport=8189 profile=any >nul 2>&1
+)
+netsh advfirewall firewall show rule name="LAN Extend TV - mDNS (UDP 5353)" >nul 2>&1
+if %errorlevel% neq 0 (
+    netsh advfirewall firewall add rule name="LAN Extend TV - Hotspot DNS (UDP 53)" dir=in action=allow protocol=UDP localport=53 profile=any >nul 2>&1
+    netsh advfirewall firewall add rule name="LAN Extend TV - Hotspot Check (TCP 80)" dir=in action=allow protocol=TCP localport=80 profile=any >nul 2>&1
+    netsh advfirewall firewall add rule name="LAN Extend TV - Hotspot HTTPS (TCP 443)" dir=in action=allow protocol=TCP localport=443 profile=any >nul 2>&1
+    netsh advfirewall firewall add rule name="LAN Extend TV - mDNS (UDP 5353)" dir=in action=allow protocol=UDP localport=5353 profile=any >nul 2>&1
+)
+
+echo ======================================================
+echo   LAN Extend TV - Step 1/2: Select Display Mode
+echo ======================================================
+echo.
+echo   [1] Extend + Duplicate Mode
+echo       Creates Virtual Displays (VDD) + allows Duplicate
+echo.
+echo   [2] Duplicate Only Mode (0 Virtual Displays)
+echo       Mirror any real display to unlimited devices (no VDD)
+echo.
+echo ======================================================
+choice /c 12 /n /m "Press 1 or 2: "
+if errorlevel 2 goto MODE_DUP
+if errorlevel 1 goto MODE_EXT
+
+:MODE_EXT
+set "RUN_MODE=extend"
+goto PICK_NET
+
+:MODE_DUP
+set "RUN_MODE=duplicate"
+goto PICK_NET
+
+:PICK_NET
+echo.
+echo ======================================================
+echo   LAN Extend TV - Step 2/2: Select Network Mode
+echo ======================================================
+echo.
+echo   [1] Offline LAN / Existing Wi-Fi (Fastest, No Internet)
+echo.
+echo   [2] PC Offline Wi-Fi Hotspot (Notebook broadcasts Wi-Fi!)
+echo       ZERO Internet/Router/Phone needed - TVs join PC Wi-Fi directly
+echo.
+echo   [3] LAN + Online Backup (Cloudflare / Fallback Tunnel)
+echo       Access from any internet/4G/5G network with 4-digit PIN
+echo.
+echo ======================================================
+choice /c 123 /n /m "Press 1, 2, or 3: "
+if errorlevel 3 goto NET_TUNNEL
+if errorlevel 2 goto NET_HOTSPOT
+if errorlevel 1 goto NET_LAN
+
+:NET_LAN
+set "USE_TUNNEL=0"
+set "USE_HOTSPOT=0"
+goto START_SERVER
+
+:NET_HOTSPOT
+set "USE_TUNNEL=0"
+set "USE_HOTSPOT=1"
+goto START_SERVER
+
+:NET_TUNNEL
+set "USE_TUNNEL=1"
+set "USE_HOTSPOT=0"
+goto START_SERVER
+
+:START_SERVER
+echo.
+echo ======================================================
+echo   Stopping any previous LAN Extend TV instance...
+echo ======================================================
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and (($_.Name -eq 'node.exe' -and ($_.CommandLine -like '*server\index.js*' -or $_.CommandLine -like '*server/index.js*')) -or ($_.Name -eq 'powershell.exe' -and $_.CommandLine -like '*offline-hotspot.ps1*') -or $_.Name -eq 'mediamtx.exe' -or $_.Name -eq 'webrtc-engine.exe' -or $_.Name -eq 'input-agent.exe' -or $_.Name -eq 'audio-capture.exe' -or $_.Name -eq 'cloudflared.exe') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+timeout /t 1 /nobreak >nul
+
+echo ======================================================
+echo   Starting LAN Extend TV [Mode: %RUN_MODE%, Hotspot: %USE_HOTSPOT%, Tunnel: %USE_TUNNEL%]
+echo ======================================================
+start "" http://localhost:8090/admin
+"%NODE_BIN%" server\index.js --mode=%RUN_MODE% --hotspot=%USE_HOTSPOT% --tunnel=%USE_TUNNEL%
+pause
