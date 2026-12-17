@@ -57,6 +57,15 @@
   const btnStats = document.getElementById('btn-stats');
   const btnBack = document.getElementById('btn-back');
 
+  const standbyOverlay = document.getElementById('standby-overlay');
+  const standbyLogoImg = document.getElementById('standby-logo-img');
+  const standbyTitleEl = document.getElementById('standby-title');
+  const standbySubtitleEl = document.getElementById('standby-subtitle');
+  const standbyClockWrap = document.getElementById('standby-clock-wrap');
+  const standbyClockEl = document.getElementById('standby-clock');
+  const standbyDateEl = document.getElementById('standby-date');
+  const standbyScreenBadge = document.getElementById('standby-screen-badge');
+
   const screenGrid = document.getElementById('screen-grid');
   const hudScreenJumps = document.getElementById('hud-screen-jumps');
   let cards = [];
@@ -100,6 +109,16 @@
   let latestScreensData = [];
   let latestDuplicateData = null;
   let latestRuntimeMode = 'extend';
+  let screenControlMap = {}; // screenId -> { audioVolume, audioMuted, standby }
+  let standbyConfig = {
+    title: 'RECRUIT TRAINING CENTER ACADEMIC SYSTEM',
+    subtitle: 'กรุณารอสักครู่ — กำลังเตรียมการนำเสนอ',
+    showClock: true,
+    theme: 'executive',
+    logoUrl: '/standby-logo.png',
+    logoUpdatedAt: 0,
+  };
+  let standbyClockTimer = null;
   let initialAutoFocused = false;
   const linkWall = document.querySelector('a[href="/wall"]');
 
@@ -199,8 +218,14 @@
     if (cornerPill) cornerPill.classList.add('pill-hidden');
   }
 
-  function showCornerPill(autoHideMs = 12000) {
+  const PILL_AUTO_HIDE_MS = 60000;
+  const PILL_LEAVE_HIDE_MS = 45000;
+  const PILL_EXIT_CTRL_MS = 30000;
+  let uiOpenedAt = 0;
+
+  function showCornerPill(autoHideMs = PILL_AUTO_HIDE_MS) {
     if (!cornerPill || playerView.classList.contains('hidden')) return;
+    if (cornerPill.classList.contains('pill-hidden')) uiOpenedAt = Date.now();
     cornerPill.classList.remove('pill-hidden');
     clearTimeout(pillIdleTimer);
     if (!controlEnabled && autoHideMs > 0) {
@@ -215,20 +240,36 @@
   playerView.addEventListener('pointerdown', (e) => {
     if (e.target.closest('#corner-pill, #hud, #kbd-drawer')) return;
     if (controlEnabled) return; // When control mode is ON, clicks go to Windows desktop
+    // Guard against Android TV synthetic pointerdown right after D-pad/OK opens the bar or HUD
+    if (Date.now() - uiOpenedAt < 700) return;
 
     if (!hud.classList.contains('hidden') || !kbdDrawer.classList.contains('hidden')) {
       hud.classList.add('hidden');
       kbdDrawer.classList.add('hidden');
-      hideCornerPill();
+      showCornerPill(PILL_LEAVE_HIDE_MS);
       return;
     }
 
     if (cornerPill.classList.contains('pill-hidden')) {
-      showCornerPill(12000);
+      showCornerPill(PILL_AUTO_HIDE_MS);
     } else {
       hideCornerPill();
     }
   });
+
+  // While the control bar is ALREADY open, keep refreshing its countdown as the slow TV remote cursor moves toward it
+  // Listen to both pointermove and mousemove for full compatibility with Android TV virtual cursors
+  let lastPillMoveExtend = 0;
+  function extendPillTimerOnMove() {
+    if (controlEnabled || !cornerPill || cornerPill.classList.contains('pill-hidden')) return;
+    if (isControlUiBusy()) return;
+    const now = Date.now();
+    if (now - lastPillMoveExtend < 500) return;
+    lastPillMoveExtend = now;
+    showCornerPill(PILL_AUTO_HIDE_MS);
+  }
+  playerView.addEventListener('pointermove', extendPillTimerOnMove);
+  playerView.addEventListener('mousemove', extendPillTimerOnMove);
 
   cornerPill.addEventListener('mouseenter', () => {
     if (!cornerPill.classList.contains('pill-hidden')) {
@@ -237,7 +278,7 @@
   });
   cornerPill.addEventListener('mouseleave', () => {
     if (!isControlUiBusy() && !cornerPill.classList.contains('pill-hidden')) {
-      showCornerPill(8000);
+      showCornerPill(PILL_LEAVE_HIDE_MS);
     }
   });
   // Keep control bar & HUD open while TV remote focus is moving inside them
@@ -246,7 +287,7 @@
   cornerPill.addEventListener('focusout', () => {
     setTimeout(() => {
       if (!isControlUiBusy() && !cornerPill.classList.contains('pill-hidden')) {
-        showCornerPill(10000);
+        showCornerPill(PILL_LEAVE_HIDE_MS);
       }
     }, 80);
   });
@@ -453,6 +494,24 @@
       const data = await res.json();
       latestRuntimeMode = data.runtimeMode || 'extend';
       latestDuplicateData = data.duplicate || null;
+      if (data.standby && typeof data.standby === 'object') {
+        standbyConfig = { ...standbyConfig, ...data.standby };
+      }
+      if (latestDuplicateData) {
+        screenControlMap.mirror = {
+          audioVolume: typeof latestDuplicateData.audioVolume === 'number' ? latestDuplicateData.audioVolume : 100,
+          audioMuted: Boolean(latestDuplicateData.audioMuted),
+          standby: Boolean(latestDuplicateData.standby),
+        };
+      }
+      (data.screens || []).forEach((s) => {
+        screenControlMap[s.id] = {
+          audioVolume: typeof s.audioVolume === 'number' ? s.audioVolume : 100,
+          audioMuted: Boolean(s.audioMuted),
+          standby: Boolean(s.standby),
+        };
+      });
+      if (currentScreen) applyCurrentScreenControls();
 
       const displayItems = [];
       if (latestRuntimeMode === 'duplicate') {
@@ -486,13 +545,21 @@
 
         const lockedByOther = !s.isDuplicate && Boolean(s.lock && s.lock.sessionId !== TAB_SESSION_ID);
 
-        if (title) title.textContent = s.name || (s.isDuplicate ? 'แชร์จอเดียวกัน' : s.id.toUpperCase());
+        if (title) {
+          if (s.sourceType === 'window' && (s.windowTitle || s.windowProcess)) {
+            const proc = s.windowProcess ? `[${s.windowProcess}] ` : '';
+            title.textContent = `หน้าต่าง: ${proc}${s.windowTitle || ''}`;
+          } else {
+            title.textContent = s.name || (s.isDuplicate ? 'แชร์จอเดียวกัน' : s.id.toUpperCase());
+          }
+        }
         if (meta) {
           const w = s.effectiveWidth || s.width;
           const h = s.effectiveHeight || s.height;
           const f = s.effectiveFps || s.fps;
           const br = s.effectiveBitrateKbps || s.bitrateKbps;
-          meta.textContent = `${w}×${h} · ${f} fps · ${(br / 1000).toFixed(1)} Mbps${s.usingAutoQuality ? ' (Auto)' : ''}`;
+          const srcMode = s.sourceType === 'window' ? 'เฉพาะหน้าต่าง · ' : '';
+          meta.textContent = `${srcMode}${w}×${h} · ${f} fps · ${(br / 1000).toFixed(1)} Mbps${s.usingAutoQuality ? ' (Auto)' : ''}`;
         }
 
         if (card) {
@@ -664,6 +731,7 @@
   }
 
   function toggleFullscreen() {
+    if (currentScreen) ensureAudioPlaying();
     const el = playerView;
     if (document.fullscreenElement || document.webkitFullscreenElement) {
       const exit = document.exitFullscreen || document.webkitExitFullscreen;
@@ -673,6 +741,24 @@
       if (req) try { req.call(el); } catch {}
     }
   }
+
+  // Some Android TV / Mobile / Chrome browsers momentarily pause or mute <video> during fullscreen transition
+  function restoreAudioAfterFullscreen() {
+    if (!currentScreen) return;
+    ensureAudioPlaying();
+    setTimeout(() => {
+      if (currentScreen) ensureAudioPlaying();
+    }, 180);
+  }
+  document.addEventListener('fullscreenchange', restoreAudioAfterFullscreen);
+  document.addEventListener('webkitfullscreenchange', restoreAudioAfterFullscreen);
+  video.addEventListener('pause', () => {
+    if (currentScreen && !playerView.classList.contains('hidden')) {
+      setTimeout(() => {
+        if (currentScreen && video.paused) ensureAudioPlaying();
+      }, 150);
+    }
+  });
 
   function setStatus(msg, sub = '') {
     statusText.textContent = msg;
@@ -684,21 +770,124 @@
     statusOverlay.classList.add('hidden');
   }
 
-  // ===== Auto-Unlock Destination Audio (No Manual Audio Button Needed) =====
+  // ===== Per-Screen Audio Mixer & Presentation Standby Logo Controller =====
+  function getEffectiveControl(screenId = currentScreen) {
+    const c = (screenId && screenControlMap[screenId]) || {};
+    const vol = typeof c.audioVolume === 'number' && Number.isFinite(c.audioVolume)
+      ? Math.max(0, Math.min(100, Math.round(c.audioVolume)))
+      : 100;
+    const muted = Boolean(c.audioMuted);
+    const standby = Boolean(c.standby);
+    return { audioVolume: vol, audioMuted: muted, standby };
+  }
+
+  function updateStandbyClock() {
+    if (!standbyClockEl) return;
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    standbyClockEl.textContent = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    if (standbyDateEl) {
+      try {
+        standbyDateEl.textContent = now.toLocaleDateString('th-TH', {
+          weekday: 'long',
+          year: 'numeric',
+          month: 'long',
+          day: 'numeric',
+        });
+      } catch {
+        standbyDateEl.textContent = now.toDateString();
+      }
+    }
+  }
+
+  function renderStandbyConfigVisuals() {
+    if (!standbyOverlay) return;
+    const theme = ['executive', 'clean', 'dark'].includes(standbyConfig.theme)
+      ? standbyConfig.theme
+      : 'executive';
+    standbyOverlay.classList.remove('theme-executive', 'theme-clean', 'theme-dark');
+    standbyOverlay.classList.add(`theme-${theme}`);
+
+    if (standbyLogoImg) {
+      const base = standbyConfig.logoUrl || '/standby-logo.png';
+      const ver = standbyConfig.logoUpdatedAt || 0;
+      const src = ver ? `${base}?t=${ver}` : base;
+      if (standbyLogoImg.dataset.src !== src) {
+        standbyLogoImg.dataset.src = src;
+        standbyLogoImg.src = src;
+      }
+    }
+    if (standbyTitleEl) {
+      standbyTitleEl.textContent = standbyConfig.title || '';
+      standbyTitleEl.classList.toggle('hidden', !standbyConfig.title);
+    }
+    if (standbySubtitleEl) {
+      standbySubtitleEl.textContent = standbyConfig.subtitle || '';
+      standbySubtitleEl.classList.toggle('hidden', !standbyConfig.subtitle);
+    }
+    if (standbyClockWrap) {
+      standbyClockWrap.classList.toggle('hidden', standbyConfig.showClock === false);
+    }
+    if (standbyScreenBadge && currentScreen) {
+      standbyScreenBadge.textContent = currentScreen === 'mirror' ? 'DUPLICATE' : currentScreen.toUpperCase();
+    }
+  }
+
+  function applyCurrentScreenControls() {
+    if (!currentScreen) {
+      if (standbyOverlay) standbyOverlay.classList.add('standby-hidden');
+      clearInterval(standbyClockTimer);
+      standbyClockTimer = null;
+      return;
+    }
+
+    const ctrl = getEffectiveControl(currentScreen);
+    const shouldMute = ctrl.audioMuted || ctrl.standby || ctrl.audioVolume <= 0;
+    const targetVol = Math.max(0, Math.min(1, ctrl.audioVolume / 100));
+
+    video.volume = targetVol;
+    video.muted = shouldMute;
+
+    if (standbyOverlay) {
+      renderStandbyConfigVisuals();
+      if (ctrl.standby) {
+        standbyOverlay.classList.remove('standby-hidden');
+        standbyOverlay.setAttribute('aria-hidden', 'false');
+        updateStandbyClock();
+        if (!standbyClockTimer) {
+          standbyClockTimer = setInterval(updateStandbyClock, 1000);
+        }
+      } else {
+        standbyOverlay.classList.add('standby-hidden');
+        standbyOverlay.setAttribute('aria-hidden', 'true');
+        clearInterval(standbyClockTimer);
+        standbyClockTimer = null;
+        if (!shouldMute && video.paused) {
+          ensureAudioPlaying();
+        }
+      }
+    }
+  }
+
+  // ===== Auto-Unlock Destination Audio (Respects Admin Per-Screen Mixer & Standby Mute!) =====
   let audioUnlockAttached = false;
   let playInFlight = false;
   function ensureAudioPlaying() {
-    video.muted = false;
-    video.volume = 1;
-    if (!video.paused && !video.muted) return;
+    const ctrl = getEffectiveControl(currentScreen);
+    const adminSilent = ctrl.audioMuted || ctrl.standby || ctrl.audioVolume <= 0;
+    const targetVol = Math.max(0, Math.min(1, ctrl.audioVolume / 100));
+    video.volume = targetVol;
+    video.muted = adminSilent;
+    if (!video.paused && video.muted === adminSilent) return;
     if (playInFlight) return;
     playInFlight = true;
     const p = video.play();
     if (p && typeof p.then === 'function') {
       p.then(() => {
         playInFlight = false;
-        video.muted = false;
-        video.volume = 1;
+        const latest = getEffectiveControl(currentScreen);
+        video.volume = Math.max(0, Math.min(1, latest.audioVolume / 100));
+        video.muted = latest.audioMuted || latest.standby || latest.audioVolume <= 0;
       }).catch((err) => {
         playInFlight = false;
         // NEVER mute on AbortError (happens normally when 2nd track arrives while play() is pending!)
@@ -716,8 +905,7 @@
           showToast('แตะหน้าจอหรือกดปุ่มใดก็ได้ 1 ครั้งเพื่อเปิดเสียงอัตโนมัติ', 3800);
           const unlock = () => {
             audioUnlockAttached = false;
-            video.muted = false;
-            video.volume = 1;
+            applyCurrentScreenControls();
             video.play().catch(() => {});
             window.removeEventListener('pointerdown', unlock, true);
             window.removeEventListener('keydown', unlock, true);
@@ -905,7 +1093,7 @@
       }
       if (!silent) {
         showToast('ออกจากโหมดควบคุมแล้ว (โหมดดูอย่างเดียว)', 2000);
-        showCornerPill(2500);
+        showCornerPill(PILL_EXIT_CTRL_MS);
       } else {
         hideCornerPill();
       }
@@ -1341,8 +1529,9 @@
     }, 1000);
   }
 
-  // ===== TV Presence WebSocket (Allows PC Admin Panel to Push-Cast directly to this TV!) =====
+  // ===== TV Presence WebSocket (Push-Cast + Live Audio Mixer + Standby Logo + Wi-Fi Keepalive Ping!) =====
   let presenceWs = null;
+  let presencePingTimer = null;
   function notifyPresenceState() {
     if (presenceWs && presenceWs.readyState === WebSocket.OPEN) {
       presenceWs.send(JSON.stringify({ type: 'state', screenId: currentScreen, deviceLabel: DEVICE_LABEL }));
@@ -1354,7 +1543,19 @@
     const url = `${proto}//${location.host}/ws/presence?sessionId=${encodeURIComponent(TAB_SESSION_ID)}&device=${encodeURIComponent(DEVICE_LABEL)}`;
     const sock = new WebSocket(url);
     presenceWs = sock;
-    sock.onopen = () => notifyPresenceState();
+    sock.onopen = () => {
+      notifyPresenceState();
+      if (currentScreen) pollMenuStatus();
+      clearInterval(presencePingTimer);
+      // Periodic 8s bidirectional ping keeps Android TV / SoftAP Wi-Fi radio awake & prevents idle kicks!
+      presencePingTimer = setInterval(() => {
+        if (presenceWs && presenceWs.readyState === WebSocket.OPEN) {
+          try {
+            presenceWs.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+          } catch {}
+        }
+      }, 8000);
+    };
     sock.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
@@ -1364,12 +1565,25 @@
         } else if (msg.type === 'stop-cast') {
           returnToMenu();
           showToast('เครื่องหลักสั่งหยุดการ Cast แล้ว', 2500);
+        } else if (msg.type === 'screen-controls') {
+          if (msg.screens && typeof msg.screens === 'object') {
+            Object.assign(screenControlMap, msg.screens);
+          }
+          if (msg.standbyConfig && typeof msg.standbyConfig === 'object') {
+            standbyConfig = { ...standbyConfig, ...msg.standbyConfig };
+          }
+          applyCurrentScreenControls();
+        } else if (msg.type === 'standby-config' && msg.standbyConfig) {
+          standbyConfig = { ...standbyConfig, ...msg.standbyConfig };
+          applyCurrentScreenControls();
         }
       } catch {}
     };
     sock.onclose = () => {
       if (presenceWs === sock) {
         presenceWs = null;
+        clearInterval(presencePingTimer);
+        presencePingTimer = null;
         setTimeout(connectPresenceWs, 2500);
       }
     };
@@ -1402,6 +1616,7 @@
     else if (mode === 'webrtc') startWebRTC(screenId, false);
     else startWebRTC(screenId, true);
 
+    applyCurrentScreenControls();
     startStatsMonitor();
   }
 
@@ -1459,6 +1674,7 @@
     releaseWakeLock();
     kbdDrawer.classList.add('hidden');
     hud.classList.add('hidden');
+    applyCurrentScreenControls();
     playerView.classList.add('hidden');
     menuView.classList.remove('hidden');
     initialAutoFocused = false;
@@ -1481,6 +1697,7 @@
     const opening = hud.classList.contains('hidden');
     hud.classList.toggle('hidden', !opening);
     if (opening) {
+      uiOpenedAt = Date.now();
       clearTimeout(pillIdleTimer);
       cornerPill.classList.remove('pill-hidden');
       pollMenuStatus();
@@ -1489,7 +1706,7 @@
         if (!hud.classList.contains('hidden') && btnBack) btnBack.focus();
       }, 40);
     } else if (!controlEnabled) {
-      showCornerPill(10000);
+      showCornerPill(PILL_LEAVE_HIDE_MS);
     }
   });
 
@@ -1572,12 +1789,13 @@
         const opening = hud.classList.contains('hidden');
         hud.classList.toggle('hidden', !opening);
         if (opening) {
+          uiOpenedAt = Date.now();
           clearTimeout(pillIdleTimer);
           cornerPill.classList.remove('pill-hidden');
           pollMenuStatus();
           setTimeout(() => { if (btnBack) btnBack.focus(); }, 40);
         } else {
-          showCornerPill(10000);
+          showCornerPill(PILL_LEAVE_HIDE_MS);
         }
         return;
       }
@@ -1586,7 +1804,7 @@
         const pillWasHidden = cornerPill.classList.contains('pill-hidden') && hud.classList.contains('hidden');
         if (pillWasHidden) {
           e.preventDefault();
-          showCornerPill(12000);
+          showCornerPill(PILL_AUTO_HIDE_MS);
           if (btnMenuPill) btnMenuPill.focus();
           return;
         }

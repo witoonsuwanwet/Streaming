@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>LAN Extend — Control</title>
-  <link rel="stylesheet" href="/admin.css?v=3">
+  <link rel="stylesheet" href="/admin.css?v=8">
 </head>
 <body>
   <!-- Studio Top Header -->
@@ -90,6 +90,93 @@
         </div>
       </div>
 
+      <!-- Presentation / Conference Quick Control Bar (Standby Logo + Master Audio Mixer) -->
+      <div class="card conference-bar" id="conference-bar" style="margin-bottom:14px;">
+        <div class="conf-left">
+          <span class="conf-badge">พรีเซนต์ / ประชุม</span>
+          <span class="muted" id="conf-summary">พร้อมใช้งาน · ทุกจอกำลังฉายปกติ</span>
+        </div>
+        <div class="btn-row">
+          <label class="standby-toggle-pill standby-all-pill" id="standby-all-wrap" title="เปิด/ปิดหน้าจอพักโลโก้ทุกจอ (TV และ Duplicate) พร้อมกัน">
+            <span class="standby-toggle-label">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 20h8"/><circle cx="12" cy="11" r="2.2"/></svg>
+              <span id="standby-all-txt">พักจอทุกจอ</span>
+            </span>
+            <span class="switch switch-standby">
+              <input type="checkbox" id="chk-standby-all" aria-label="สลับพักหน้าจอทุกจอ">
+              <span></span>
+            </span>
+          </label>
+          <button type="button" class="btn sm ghost hidden" id="btn-standby-all-off" title="กลับเข้าสู่การฉายภาพปกติทุกจอทันที">ฉายต่อทุกจอ</button>
+          <span class="conf-sep" aria-hidden="true"></span>
+          <button type="button" class="btn sm ghost" id="btn-mixer-mute-all" title="ปิดเสียงลำโพงปลายทางทุกจอพร้อมกัน">ปิดเสียงทุกจอ</button>
+          <button type="button" class="btn sm ghost" id="btn-mixer-unmute-all" title="เปิดเสียงลำโพงปลายทางทุกจอพร้อมกัน">เปิดเสียงทุกจอ</button>
+          <span class="conf-sep" aria-hidden="true"></span>
+          <button type="button" class="btn sm ghost" id="btn-standby-config-toggle">ตั้งค่าหน้าจอพัก Logo</button>
+        </div>
+      </div>
+
+      <!-- Collapsible Standby Logo Config Drawer -->
+      <div class="card hidden" id="standby-config-card" style="margin-bottom:16px;">
+        <div class="card-head" style="margin-bottom:12px;">
+          <div>
+            <h3>ตั้งค่าหน้าจอพักโลโก้ (Presentation Standby Screen)</h3>
+            <p class="muted">แสดงบนจอ TV / โปรเจกเตอร์ระหว่างพักเบรก เปลี่ยนสไลด์ หรือเตรียมไฟล์ โดยไม่ต้องปิดสตรีม (กดสลับกลับภาพจริงได้ทันทีใน 0 วิ)</p>
+          </div>
+          <button type="button" class="btn sm ghost" id="btn-standby-config-close">ซ่อน</button>
+        </div>
+
+        <div class="standby-cfg-grid">
+          <div class="standby-preview-col">
+            <div class="standby-preview-stage theme-executive" id="standby-preview-stage">
+              <div class="standby-preview-logo-stage">
+                <img id="standby-preview-logo" src="/standby-logo.png" alt="Standby Logo Preview">
+              </div>
+              <div class="standby-preview-title" id="standby-preview-title">RECRUIT TRAINING CENTER ACADEMIC SYSTEM</div>
+              <div class="standby-preview-subtitle" id="standby-preview-subtitle">กรุณารอสักครู่ — กำลังเตรียมการนำเสนอ</div>
+              <div class="standby-preview-clock mono" id="standby-preview-clock">09:30 · วันพฤหัสบดี</div>
+            </div>
+            <div class="btn-row" style="margin-top:10px;">
+              <input type="file" id="inp-standby-logo-file" accept="image/png,image/jpeg,image/webp,image/svg+xml" class="hidden">
+              <button type="button" class="btn sm ghost" id="btn-standby-upload-logo">อัปโหลดโลโก้ใหม่...</button>
+              <button type="button" class="btn sm ghost" id="btn-standby-reset-logo">ใช้โลโก้ RTCAS เดิม</button>
+            </div>
+          </div>
+
+          <div class="standby-form-col">
+            <div class="field-row">
+              <span class="field-label">หัวข้อหลัก (แสดงใต้โลโก้)</span>
+              <input class="input" type="text" id="inp-standby-title" maxlength="120" placeholder="เช่น RECRUIT TRAINING CENTER ACADEMIC SYSTEM">
+            </div>
+            <div class="field-row">
+              <span class="field-label">ข้อความรอง / สถานะการประชุม</span>
+              <input class="input" type="text" id="inp-standby-subtitle" maxlength="160" placeholder="เช่น กรุณารอสักครู่ — กำลังเตรียมการนำเสนอ">
+            </div>
+            <div class="form-grid-2">
+              <div class="field-row">
+                <span class="field-label">ธีมหน้าจอพัก</span>
+                <select class="input" id="sel-standby-theme">
+                  <option value="executive">ทางการ — น้ำเงินกรมท่า (แนะนำ)</option>
+                  <option value="clean">สว่างสะอาดตา — ขาว/มุก</option>
+                  <option value="dark">มืดมินิมอล — Dark Studio</option>
+                </select>
+              </div>
+              <div class="field-row" style="justify-content:center;">
+                <span class="field-label">แสดงนาฬิกาและวันที่</span>
+                <label style="display:inline-flex;align-items:center;gap:8px;height:34px;cursor:pointer;">
+                  <span class="switch"><input type="checkbox" id="chk-standby-clock" checked><span></span></span>
+                  <span class="muted">แสดงเวลาปัจจุบันบนจอพัก</span>
+                </label>
+              </div>
+            </div>
+            <div class="card-actions" style="margin-top:6px;">
+              <button type="button" class="btn sm primary" id="btn-standby-save">บันทึก &amp; อัปเดตทุกจอทันที</button>
+              <span class="muted" id="standby-save-hint" style="font-size:11.5px;">การตั้งค่านี้มีผลทันทีบนทุกจอที่พักหน้าจออยู่</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- Quick LAN / Mobile Hotspot URL QR Card (Toggleable from topbar QR button) -->
       <div class="card hidden" id="lan-qr-card" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding:12px 16px;">
         <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
@@ -150,16 +237,31 @@
         <div class="screen-meta-bar mono" id="dup-metrics" style="margin-top:8px;">กำลังโหลด...</div>
         <div id="dup-err" class="error-box hidden" style="margin-top:8px;"></div>
 
-        <div class="form-grid-2" style="margin-top:12px;">
-          <div class="field-row">
-            <span class="field-label">จอต้นทางที่จะ Duplicate (จอจริงจอไหนก็ได้)</span>
+        <div class="field-row" style="margin-top:12px;">
+          <span class="field-label">รูปแบบการแชร์หน้าจอ (เลือกแชร์ทั้งจอ หรือเฉพาะหน้าต่างโปรแกรม)</span>
+          <div class="source-toggle" role="group" aria-label="รูปแบบการแชร์ Duplicate">
+            <button type="button" class="source-toggle-btn active" id="btn-dup-src-display" data-src="display">แชร์จอทั้งหมด</button>
+            <button type="button" class="source-toggle-btn" id="btn-dup-src-window" data-src="window">เลือกหน้าต่างโปรแกรม</button>
+          </div>
+        </div>
+
+        <div class="form-grid-2" style="margin-top:10px;">
+          <div class="field-row" id="dup-disp-wrap">
+            <span class="field-label">จอต้นทางที่จะแชร์ทั้งหมด (จอจริงจอไหนก็ได้)</span>
             <select class="input" id="dup-disp"></select>
+          </div>
+          <div class="field-row hidden" id="dup-win-wrap">
+            <span class="field-label">หน้าต่างโปรแกรมที่จะแชร์</span>
+            <div class="inline-picker-row">
+              <select class="input" id="dup-win"></select>
+              <button type="button" class="btn sm ghost" id="btn-dup-win-refresh" title="รีเฟรชรายการหน้าต่างโปรแกรมที่เปิดอยู่">รีเฟรช</button>
+            </div>
           </div>
           <div class="field-row">
             <span class="field-label">แหล่งเสียงโหมด Duplicate</span>
             <select class="input" id="dup-audio">
               <option value="system">เสียงทั้งเครื่อง (แนะนำสำหรับ Duplicate)</option>
-              <option value="display">เฉพาะโปรแกรมที่เปิดบนจอต้นทางนี้</option>
+              <option value="display">เฉพาะโปรแกรม/หน้าต่างที่เลือก</option>
             </select>
           </div>
         </div>
@@ -169,6 +271,24 @@
           <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
             <input type="checkbox" id="dup-allow-ctrl">
             <span>อนุญาตควบคุมเมาส์/คีย์บอร์ด</span>
+          </label>
+        </div>
+
+        <div class="screen-ctrl-strip" style="margin-top:10px;">
+          <div class="mixer-group" title="ปรับระดับเสียงปลายทางของจอ Duplicate แบบเรียลไทม์">
+            <button type="button" class="btn sm btn-mute-toggle" id="btn-mute-mirror" aria-label="เปิด/ปิดเสียง Duplicate">🔊</button>
+            <input type="range" class="mixer-slider" id="vol-mirror" min="0" max="100" step="1" value="100" aria-label="ระดับเสียง Duplicate">
+            <span class="mixer-pct mono" id="vol-pct-mirror">100%</span>
+          </div>
+          <label class="standby-toggle-pill" id="standby-wrap-mirror" title="สลับเปิด/ปิดหน้าจอพักโลโก้สำหรับ DUPLICATE">
+            <span class="standby-toggle-label">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 20h8"/><circle cx="12" cy="11" r="2.2"/></svg>
+              <span id="standby-txt-mirror">พักจอ</span>
+            </span>
+            <span class="switch switch-standby">
+              <input type="checkbox" id="chk-standby-mirror" aria-label="สลับพักจอ DUPLICATE">
+              <span></span>
+            </span>
           </label>
         </div>
 
@@ -201,9 +321,20 @@
               </select>
             </div>
           </div>
-          <div class="field-row" style="margin-top:8px;">
-            <span class="field-label">Bitrate (kbps)</span>
-            <input class="input mono" type="number" id="dup-br" min="1500" max="40000" step="500" value="6000">
+          <div class="form-grid-2" style="margin-top:8px;">
+            <div class="field-row">
+              <span class="field-label">โหมดจับภาพ</span>
+              <select class="input" id="dup-cap">
+                <option value="auto">Auto (DXGI GPU → GDI)</option>
+                <option value="ddagrab">DXGI GPU (รองรับ Chrome / วิดีโอ / เกม)</option>
+                <option value="gdigrab">GDI Region</option>
+                <option value="gdigrab_window">GDI Window (จับเฉพาะหน้าต่างแม้โดนบัง)</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <span class="field-label">Bitrate (kbps)</span>
+              <input class="input mono" type="number" id="dup-br" min="1500" max="40000" step="500" value="6000">
+            </div>
           </div>
           <div class="card-actions" style="margin-top:10px;">
             <button class="btn sm primary" id="btn-dup-apply">บันทึกค่า Duplicate</button>
@@ -241,9 +372,10 @@
       <div class="toolbar">
         <div class="toolbar-left">
           <h2 class="section-title">ทีวีและการสั่ง Cast ในวงแลน</h2>
-          <p class="section-desc">สั่งส่งหน้าจอขึ้น TV ที่เปิดเว็บค้างไว้ (WebRTC Offline 100%) หรือค้นหา Smart TV ในวง Wi-Fi</p>
+          <p class="section-desc">เลือกแชร์จอทั้งหมด หรือเลือกเฉพาะหน้าต่างโปรแกรม แล้วสั่งส่งขึ้น TV ในวงแลนได้ทันที (WebRTC Offline 100%)</p>
         </div>
         <div class="toolbar-right">
+          <button id="btn-refresh-windows-cast" class="btn ghost">รีเฟรชรายการหน้าต่าง</button>
           <button id="btn-scan-tvs" class="btn primary">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
               <circle cx="11" cy="11" r="8"/>
@@ -377,10 +509,10 @@
 
               <div class="setting-row">
                 <div>
-                  <div class="setting-label">เด้งหน้าเว็บอัตโนมัติตอนเกาะ Wi-Fi (Captive Portal)</div>
-                  <div class="setting-hint">เปิดหน้าเข้าชมทันทีบนมือถือ/TV ที่รองรับ (ระบบจะอนุมัติ Wi-Fi อัตโนมัติหลัง 2 รอบหรือ 8 วินาทีเพื่อกันหลุด · หากใช้กับ TV รุ่นที่ขึ้นไอคอนเตือน แนะนำปิดสวิตช์นี้)</div>
+                  <div class="setting-label">เด้งหน้าเว็บอัตโนมัติบนมือถือ (Captive Portal — ปิดไว้แนะนำสำหรับทีวี)</div>
+                  <div class="setting-hint">ปิดไว้ = โหมดกัน Android TV / Google TV / Samsung / LG / Xiaomi / TCL เตะ Wi-Fi ออกเมื่อไม่มีเน็ต (ตอบ 204 ทันที + Fast TCP Reset) · แม้เปิดสวิตช์นี้ระบบก็ยังปกป้อง TV ให้อัตโนมัติ</div>
                 </div>
-                <label class="switch"><input type="checkbox" id="chk-hotspot-captive" checked><span></span></label>
+                <label class="switch"><input type="checkbox" id="chk-hotspot-captive"><span></span></label>
               </div>
 
               <div class="muted mono" id="hotspot-diag" style="font-size:11.5px;padding:6px 0 2px;"></div>
@@ -521,8 +653,69 @@
     </section>
   </main>
 
+  <!-- Visual Window Preview Gallery Modal (for TV1..N Send / Return) -->
+  <div id="win-preview-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="win-modal-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <div>
+          <h3 id="win-modal-title">พรีวิวหน้าต่างโปรแกรม</h3>
+          <p class="muted" id="win-modal-sub" style="font-size:12.5px;margin-top:2px;">คลิกภาพพรีวิวเพื่อส่งหน้าต่างไปแสดงบนจอนั้น หรือกดสลับ ส่งฉาย / ดึงกลับ</p>
+        </div>
+        <button type="button" class="btn sm ghost" id="btn-win-modal-close">ปิด</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="modal-controls-row">
+          <input class="input" id="win-modal-search" type="search" placeholder="ค้นหาชื่อโปรแกรมหรือหน้าต่าง..." style="max-width:320px;">
+          <div class="btn-row">
+            <span class="muted" id="win-modal-count" style="font-size:12px;"></span>
+            <button type="button" class="btn sm ghost" id="btn-win-modal-refresh">รีเฟรชพรีวิว</button>
+          </div>
+        </div>
+
+        <div id="win-modal-grid" class="win-gallery-grid"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Cast Source Picker Modal (Entire Screen OR Specific Program Window) -->
+  <div id="cast-picker-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="cast-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="cast-modal-title">เลือกสิ่งที่ต้องการ Cast</h3>
+          <p class="muted" id="cast-modal-target" style="font-size:12.5px;margin-top:2px;">ปลายทาง: TV</p>
+        </div>
+        <button type="button" class="btn sm ghost" id="btn-cast-modal-close">ปิด</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="modal-controls-row">
+          <div class="source-toggle" role="tablist" aria-label="เลือกประเภทแหล่งภาพ">
+            <button type="button" class="source-toggle-btn active" id="btn-modal-tab-display" data-mode="display">แชร์จอทั้งหมด</button>
+            <button type="button" class="source-toggle-btn" id="btn-modal-tab-window" data-mode="window">เลือกหน้าต่างโปรแกรม</button>
+          </div>
+          <button type="button" class="btn sm ghost" id="btn-modal-refresh">รีเฟรชรายการ</button>
+        </div>
+
+        <div id="cast-modal-list" class="picker-list"></div>
+      </div>
+
+      <div class="modal-foot">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="muted" style="font-size:12px;">ช่องสัญญาณ:</span>
+          <select class="input" id="cast-modal-channel" style="width:auto;min-width:150px;"></select>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn sm ghost" id="btn-cast-modal-cancel">ยกเลิก</button>
+          <button type="button" class="btn sm primary" id="btn-cast-modal-confirm">เริ่ม Cast ทันที</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
   <script src="/qr.js?v=1"></script>
-  <script src="/admin.js?v=11"></script>
+  <script src="/admin.js?v=19"></script>
 </body>
 </html>

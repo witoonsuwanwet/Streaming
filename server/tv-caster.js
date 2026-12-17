@@ -319,6 +319,11 @@ class TvCaster {
             if (msg.type === 'state') {
               entry.currentScreen = msg.screenId || null;
               if (msg.deviceLabel) entry.deviceLabel = msg.deviceLabel;
+            } else if (msg.type === 'ping') {
+              // Bidirectional Wi-Fi keepalive echo so Android TV / SoftAP never sleeps on idle
+              if (!socket.destroyed && socket.writable) {
+                socket.write(encodeWsText(JSON.stringify({ type: 'pong', ts: msg.ts || Date.now() })));
+              }
             }
           } catch {}
         }
@@ -345,6 +350,15 @@ class TvCaster {
       : JSON.stringify({ type: 'stop-cast' });
     entry.socket.write(encodeWsText(payload));
     return { ok: true };
+  }
+
+  broadcastJson(obj) {
+    const frame = encodeWsText(JSON.stringify(obj));
+    for (const entry of this.browserTvs.values()) {
+      if (entry && entry.socket && !entry.socket.destroyed && entry.socket.writable) {
+        try { entry.socket.write(frame); } catch {}
+      }
+    }
   }
 
   getBrowserTvs() {

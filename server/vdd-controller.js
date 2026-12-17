@@ -9,6 +9,7 @@ class VddController {
     this.helperPath = path.join(rootDir, 'bin', 'vdd-helper.exe');
     this.thumbDir = path.join(rootDir, 'config', '_thumbs');
     this.thumbCache = new Map(); // key -> { buf, ts, pending }
+    this.winThumbCache = new Map(); // hwnd -> { buf, ts, pending }
     this.busy = false;
   }
 
@@ -54,6 +55,41 @@ class VddController {
     return pending;
   }
 
+  async captureWindowThumbnailBuffer(hwndHex, maxAgeMs = 2500) {
+    const clean = String(hwndHex || '').trim().toUpperCase();
+    if (!/^0X[0-9A-F]+$/.test(clean)) return null;
+    const key = clean.replace(/^0X/, '0x');
+
+    const cached = this.winThumbCache.get(key);
+    const now = Date.now();
+    if (cached && cached.buf && maxAgeMs > 0 && now - cached.ts < maxAgeMs) {
+      return cached.buf;
+    }
+    if (cached && cached.pending) {
+      return cached.pending;
+    }
+
+    if (this.winThumbCache.size > 48) {
+      for (const [k, v] of this.winThumbCache.entries()) {
+        if (!v.pending && now - v.ts > 30000) this.winThumbCache.delete(k);
+      }
+    }
+
+    const outPath = path.join(this.thumbDir, `win_${key}.jpg`);
+    const pending = this._runHelper(['win-thumb', key, '320', '180', outPath], 4000).then((res) => {
+      if (res && res.ok && fs.existsSync(outPath)) {
+        const buf = fs.readFileSync(outPath);
+        this.winThumbCache.set(key, { buf, ts: Date.now(), pending: null });
+        return buf;
+      }
+      this.winThumbCache.delete(key);
+      return null;
+    });
+
+    this.winThumbCache.set(key, { buf: cached ? cached.buf : null, ts: cached ? cached.ts : 0, pending });
+    return pending;
+  }
+
   _runHelper(args, timeoutMs = 6000) {
     return new Promise((resolve) => {
       if (!fs.existsSync(this.helperPath)) {
@@ -65,9 +101,12 @@ class VddController {
           const parsed = JSON.parse(text);
           resolve(parsed);
         } catch {
+          const reason = err && err.killed
+            ? `vdd-helper timeout (${Math.round(timeoutMs / 1000)}s)`
+            : (stderr || text || (err ? err.message : '')).trim();
           resolve({
             ok: !err,
-            error: err ? (stderr || err.message || text).trim() : null,
+            error: err ? reason : null,
           });
         }
       });
@@ -75,15 +114,19 @@ class VddController {
   }
 
   async getStatus() {
-    const res = await this._runHelper(['status']);
+    let res = await this._runHelper(['status'], 10000);
+    if (!res || !res.deviceFound) {
+      await new Promise((r) => setTimeout(r, 1200));
+      res = await this._runHelper(['status'], 10000);
+    }
     return {
-      deviceFound: Boolean(res.deviceFound),
-      instanceId: res.instanceId || null,
-      deviceStatus: res.deviceStatus || 'Not installed',
-      problem: res.problem || null,
-      pipeAvailable: Boolean(res.pipeAvailable),
-      xmlExists: Boolean(res.xmlExists),
-      configuredCount: typeof res.configuredCount === 'number' ? res.configuredCount : 0,
+      deviceFound: Boolean(res && res.deviceFound),
+      instanceId: (res && res.instanceId) || null,
+      deviceStatus: (res && res.deviceStatus) || 'Not installed',
+      problem: (res && res.problem) || null,
+      pipeAvailable: Boolean(res && res.pipeAvailable),
+      xmlExists: Boolean(res && res.xmlExists),
+      configuredCount: res && typeof res.configuredCount === 'number' ? res.configuredCount : 0,
     };
   }
 
@@ -109,7 +152,7 @@ class VddController {
         rescueInfo = await this.rescueWindows();
       }
 
-      const res = await this._runHelper(['set-count', String(n)], 18000);
+      const res = await this._runHelper(['set-count', String(n)], 45000);
       // Wait briefly for Windows DWM to settle display coordinates after Extend topology applies
       await new Promise((r) => setTimeout(r, 900));
 

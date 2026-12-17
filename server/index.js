@@ -26,6 +26,9 @@ const MIME_TYPES = {
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
   '.ico': 'image/x-icon',
 };
 
@@ -133,6 +136,10 @@ async function main() {
     webrtcHttpPort: settings.webrtcHttpPort,
     httpPort: settings.httpPort,
   });
+  manager.onWebRtcPortsChanged = (httpPort) => {
+    mseBridge.webrtcHttpPort = httpPort;
+    tvCaster.webrtcHttpPort = httpPort;
+  };
   const vdd = new VddController({ rootDir: ROOT_DIR });
   const tunnel = new TunnelManager({ rootDir: ROOT_DIR, httpPort: settings.httpPort });
   const hotspot = new HotspotManager({ rootDir: ROOT_DIR, httpPort: settings.httpPort, settings });
@@ -154,6 +161,10 @@ async function main() {
 
   await manager.init();
   inputBridge.start();
+
+  if (!cachedVddStatus.deviceFound) {
+    cachedVddStatus = await vdd.getStatus();
+  }
 
   if (runtimeMode === 'duplicate') {
     // Duplicate-only mode: 0 virtual displays! Clean up any leftover VDD if currently active.
@@ -224,6 +235,46 @@ async function main() {
 
   await manager.startEnabledScreens(runtimeMode);
 
+  const buildControlSnapshot = () => {
+    const map = {};
+    const dup = manager.getDuplicateConfig();
+    map.mirror = {
+      audioVolume: dup.audioVolume,
+      audioMuted: Boolean(dup.audioMuted),
+      standby: Boolean(dup.standby),
+    };
+    for (const s of settings.screens) {
+      manager._normalizeScreenSource(s);
+      map[s.id] = {
+        audioVolume: s.audioVolume,
+        audioMuted: Boolean(s.audioMuted),
+        standby: Boolean(s.standby),
+      };
+    }
+    return map;
+  };
+
+  const setScreenStandby = (targetId, nextStandby) => {
+    const targets = targetId === 'all'
+      ? [manager.getDuplicateConfig(), ...settings.screens]
+      : targetId === 'mirror'
+      ? [manager.getDuplicateConfig()]
+      : [settings.screens.find((s) => s.id === targetId)].filter(Boolean);
+    if (targets.length === 0) return null;
+    for (const t of targets) {
+      manager._normalizeScreenSource(t);
+      t.standby = Boolean(nextStandby);
+    }
+    saveSettings(settings);
+    const controlMap = buildControlSnapshot();
+    tvCaster.broadcastJson({
+      type: 'screen-controls',
+      screens: controlMap,
+      standbyConfig: manager.getStandbyConfig(),
+    });
+    return controlMap;
+  };
+
   const server = http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const pathname = parsedUrl.pathname;
@@ -250,6 +301,9 @@ async function main() {
         pathname.startsWith('/api/duplicate') ||
         pathname.startsWith('/api/screens') ||
         pathname.startsWith('/api/displays/') ||
+        pathname.startsWith('/api/windows') ||
+        pathname.startsWith('/api/mixer') ||
+        pathname.startsWith('/api/standby') ||
         pathname.startsWith('/api/tvs/') ||
         pathname === '/api/tunnel/start' ||
         pathname === '/api/tunnel/stop' ||
@@ -281,7 +335,15 @@ async function main() {
       }
 
       // 3. Require PIN cookie (or ?pin=XXXX on URL) for external tunnel access
-      const isPublicStatic = pathname.endsWith('.css') || pathname.endsWith('.js') || pathname === '/favicon.ico';
+      const isPublicStatic =
+        pathname.endsWith('.css') ||
+        pathname.endsWith('.js') ||
+        pathname.endsWith('.png') ||
+        pathname.endsWith('.jpg') ||
+        pathname.endsWith('.jpeg') ||
+        pathname.endsWith('.webp') ||
+        pathname.endsWith('.svg') ||
+        pathname === '/favicon.ico';
       if (!isPublicStatic && !tunnel.isAuthenticated(req, parsedUrl)) {
         if (pathname.startsWith('/api/') || pathname.startsWith('/whep/')) {
           sendJson(res, 401, { error: 'PIN required' });
@@ -316,7 +378,7 @@ async function main() {
     // 1. WHEP WebRTC Proxy
     if (pathname.startsWith('/whep/')) {
       const targetPath = pathname.slice('/whep'.length) + (parsedUrl.search || '');
-      proxyWhep(req, res, targetPath, settings.webrtcHttpPort);
+      proxyWhep(req, res, targetPath, manager.getWebRtcHttpPort());
       return;
     }
 
@@ -424,17 +486,103 @@ async function main() {
       return;
     }
 
+    const applySourceConfig = async (targetCfg, srcBody, targetScreenId) => {
+      if (!targetCfg || !srcBody || typeof srcBody !== 'object') return;
+      if (typeof srcBody.displayIndex === 'number') {
+        targetCfg.displayIndex = srcBody.displayIndex;
+      }
+
+      // For Extend VR displays (tv1..N): NEVER crop/change capture mode to a window —
+      // always stream the full virtual display normally, and simply move the chosen window onto that display!
+      if (targetScreenId !== 'mirror') {
+        targetCfg.sourceType = 'display';
+        targetCfg.windowHwnd = '';
+        targetCfg.windowTitle = '';
+        targetCfg.windowProcess = '';
+        manager.windowBounds.delete(targetScreenId);
+        if (srcBody.sourceType === 'window' && srcBody.windowHwnd) {
+          await manager.sendWindowToScreen(targetScreenId, srcBody.windowHwnd);
+        }
+        return;
+      }
+
+      // For Duplicate (mirror): support sharing entire display OR capturing a single window
+      if (srcBody.sourceType === 'window' || srcBody.sourceType === 'display') {
+        targetCfg.sourceType = srcBody.sourceType;
+      }
+      if (typeof srcBody.windowHwnd === 'string') {
+        targetCfg.windowHwnd = srcBody.windowHwnd.trim();
+      }
+      if (typeof srcBody.windowTitle === 'string') {
+        targetCfg.windowTitle = srcBody.windowTitle.trim().slice(0, 160);
+      }
+      if (typeof srcBody.windowProcess === 'string') {
+        targetCfg.windowProcess = srcBody.windowProcess.trim().slice(0, 80);
+      }
+
+      if (targetCfg.sourceType === 'window') {
+        if (targetCfg.windowHwnd && !targetCfg.windowTitle) {
+          const foundWin = (manager.windows || []).find(
+            (w) => w.hwnd.toUpperCase() === targetCfg.windowHwnd.toUpperCase()
+          );
+          if (foundWin) {
+            targetCfg.windowTitle = foundWin.title;
+            targetCfg.windowProcess = foundWin.processName;
+          }
+        }
+        await manager.resolveWindowForScreen(targetScreenId, {
+          restoreIfMinimized: true,
+          moveToScreenDisplay: false,
+        });
+      } else {
+        manager.windowBounds.delete(targetScreenId);
+      }
+    };
+
     if (pathname === '/api/tvs/push-cast' && req.method === 'POST') {
       try {
         const body = await readJsonBody(req);
-        if (body.screenId && body.screenId !== 'mirror') {
-          // Release any old lock on that Extend screen so Admin push-cast always succeeds
-          lockManager.forceUnlock(body.screenId);
+        let targetScreenId = body.screenId || null;
+
+        // Allow selecting entire screen or specific application window right when casting!
+        const inlineSource = body.source || (body.sourceType ? body : null);
+        if (inlineSource && (inlineSource.sourceType === 'display' || inlineSource.sourceType === 'window')) {
+          if (!targetScreenId) targetScreenId = 'mirror';
+          const targetCfg = targetScreenId === 'mirror'
+            ? manager.getDuplicateConfig()
+            : settings.screens.find((s) => s.id === targetScreenId);
+          if (!targetCfg) {
+            sendJson(res, 404, { ok: false, error: `Screen not found: ${targetScreenId}` });
+            return;
+          }
+          if (targetScreenId !== 'mirror' && inlineSource.sourceType === 'window' && inlineSource.windowHwnd) {
+            // Extend VR screen: simply move the chosen window onto that VR display without touching/restarting FFmpeg!
+            const moveRes = await manager.sendWindowToScreen(targetScreenId, inlineSource.windowHwnd);
+            if (moveRes && moveRes.ok) {
+              setScreenStandby(targetScreenId, false);
+            }
+            if (!targetCfg.enabled) {
+              targetCfg.enabled = true;
+              saveSettings(settings);
+              manager.startScreen(targetScreenId);
+            }
+          } else {
+            targetCfg.enabled = true;
+            await manager.refreshDisplays();
+            await applySourceConfig(targetCfg, inlineSource, targetScreenId);
+            saveSettings(settings);
+            manager.startScreen(targetScreenId);
+          }
         }
-        const result = tvCaster.pushCastToBrowser(body.sessionId, body.screenId || null);
-        sendJson(res, result.ok ? 200 : 404, result);
+
+        if (targetScreenId && targetScreenId !== 'mirror') {
+          // Release any old lock on that Extend screen so Admin push-cast always succeeds
+          lockManager.forceUnlock(targetScreenId);
+        }
+        const result = tvCaster.pushCastToBrowser(body.sessionId, targetScreenId);
+        sendJson(res, result.ok ? 200 : 404, { ...result, screenId: targetScreenId, screens: buildControlSnapshot() });
       } catch (e) {
-        sendJson(res, 400, { error: e.message });
+        sendJson(res, 400, { ok: false, error: e.message });
       }
       return;
     }
@@ -442,10 +590,39 @@ async function main() {
     if (pathname === '/api/tvs/dlna-cast' && req.method === 'POST') {
       try {
         const body = await readJsonBody(req);
-        const result = body.screenId
-          ? await tvCaster.castViaDlna(body.ip, body.screenId)
+        let targetScreenId = body.screenId || null;
+
+        const inlineSource = body.source || (body.sourceType ? body : null);
+        if (inlineSource && (inlineSource.sourceType === 'display' || inlineSource.sourceType === 'window')) {
+          if (!targetScreenId) targetScreenId = 'mirror';
+          const targetCfg = targetScreenId === 'mirror'
+            ? manager.getDuplicateConfig()
+            : settings.screens.find((s) => s.id === targetScreenId);
+          if (targetCfg) {
+            if (targetScreenId !== 'mirror' && inlineSource.sourceType === 'window' && inlineSource.windowHwnd) {
+              const moveRes = await manager.sendWindowToScreen(targetScreenId, inlineSource.windowHwnd);
+              if (moveRes && moveRes.ok) {
+                setScreenStandby(targetScreenId, false);
+              }
+              if (!targetCfg.enabled) {
+                targetCfg.enabled = true;
+                saveSettings(settings);
+                manager.startScreen(targetScreenId);
+              }
+            } else {
+              targetCfg.enabled = true;
+              await manager.refreshDisplays();
+              await applySourceConfig(targetCfg, inlineSource, targetScreenId);
+              saveSettings(settings);
+              manager.startScreen(targetScreenId);
+            }
+          }
+        }
+
+        const result = targetScreenId
+          ? await tvCaster.castViaDlna(body.ip, targetScreenId)
           : await tvCaster.stopDlnaCast(body.ip);
-        sendJson(res, 200, result);
+        sendJson(res, 200, { ...result, screenId: targetScreenId, screens: buildControlSnapshot() });
       } catch (e) {
         sendJson(res, 400, { ok: false, error: e.message });
       }
@@ -470,7 +647,22 @@ async function main() {
         res.end();
         return;
       }
-      const disp = manager.displays[screen.displayIndex] || manager.displays[0];
+      let captureRect = null;
+      if (screen.sourceType === 'window') {
+        let winRegion = manager.windowBounds.get(targetId);
+        if (!winRegion && (screen.windowHwnd || screen.windowTitle)) {
+          winRegion = await manager.resolveWindowForScreen(targetId, { restoreIfMinimized: false });
+        }
+        if (winRegion) {
+          captureRect = {
+            x: winRegion.absX,
+            y: winRegion.absY,
+            width: winRegion.width,
+            height: winRegion.height,
+          };
+        }
+      }
+      const disp = captureRect || manager.displays[screen.displayIndex] || manager.displays[0];
       if (!disp) {
         res.writeHead(404);
         res.end();
@@ -575,7 +767,77 @@ async function main() {
     if (pathname === '/api/displays/refresh' && req.method === 'POST') {
       cachedVddStatus = await vdd.getStatus();
       const displays = await manager.refreshDisplays();
-      sendJson(res, 200, { displays, vdd: cachedVddStatus });
+      const windows = await manager.refreshWindows();
+      sendJson(res, 200, { displays, windows, vdd: cachedVddStatus });
+      return;
+    }
+
+    if ((pathname === '/api/windows' && req.method === 'GET') || (pathname === '/api/windows/refresh' && req.method === 'POST')) {
+      const displays = manager.displays.length ? manager.displays : await manager.refreshDisplays();
+      const windows = await manager.refreshWindows();
+      sendJson(res, 200, { ok: true, windows, displays });
+      return;
+    }
+
+    if (pathname === '/api/windows/thumb' && req.method === 'GET') {
+      const hwnd = parsedUrl.searchParams.get('hwnd') || '';
+      const fresh = parsedUrl.searchParams.get('fresh') === '1';
+      const buf = await vdd.captureWindowThumbnailBuffer(hwnd, fresh ? 0 : 2500);
+      if (!buf) {
+        res.writeHead(204, { 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg',
+        'Content-Length': buf.length,
+        'Cache-Control': 'no-store',
+      });
+      res.end(buf);
+      return;
+    }
+
+    if (pathname === '/api/windows/return-primary' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        let sourceScreenId = typeof body.screenId === 'string' && /^tv\d+$/.test(body.screenId)
+          ? body.screenId
+          : null;
+        if (!sourceScreenId && body.hwnd) {
+          const normHwnd = String(body.hwnd).trim().toUpperCase();
+          const curWin = (manager.windows || []).find((w) => String(w.hwnd || '').toUpperCase() === normHwnd);
+          if (curWin) {
+            const primaryDisp = (manager.displays || []).find((d) => d.primary) || manager.displays[0];
+            const primaryIdx = primaryDisp ? Number(primaryDisp.index) : 0;
+            if (Number(curWin.displayIndex) !== primaryIdx) {
+              const matchedScreen = settings.screens.find((s) => Number(s.displayIndex) === Number(curWin.displayIndex));
+              if (matchedScreen) sourceScreenId = matchedScreen.id;
+            }
+          }
+        }
+
+        // Turn ON standby logo BEFORE moving the window off the TV so viewers never see an empty desktop flash
+        let controlMap = null;
+        let prevStandby = null;
+        if (sourceScreenId) {
+          const srcCfg = settings.screens.find((s) => s.id === sourceScreenId);
+          prevStandby = srcCfg ? Boolean(srcCfg.standby) : false;
+          controlMap = setScreenStandby(sourceScreenId, true);
+          await new Promise((r) => setTimeout(r, 80));
+        }
+
+        const resMove = await manager.returnWindowToPrimary(body.hwnd);
+        if ((!resMove || !resMove.ok) && sourceScreenId && prevStandby !== null) {
+          controlMap = setScreenStandby(sourceScreenId, prevStandby);
+        }
+        sendJson(res, resMove.ok ? 200 : 400, {
+          ...resMove,
+          windows: manager.windows,
+          screens: controlMap || buildControlSnapshot(),
+        });
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e.message });
+      }
       return;
     }
 
@@ -629,6 +891,103 @@ async function main() {
     if (pathname === '/api/audio/refresh' && req.method === 'POST') {
       const devices = await manager.refreshAudioDevices();
       sendJson(res, 200, { devices });
+      return;
+    }
+
+    // ===== Per-Screen Audio Mixer (Live Volume 0..100% & Mute, Zero Stream Restart!) =====
+    const mixerMatch = pathname.match(/^\/api\/mixer\/(tv\d+|mirror|all)$/);
+    if (mixerMatch && req.method === 'POST') {
+      try {
+        const targetId = mixerMatch[1];
+        const body = await readJsonBody(req);
+        const targets = targetId === 'all'
+          ? [manager.getDuplicateConfig(), ...settings.screens]
+          : targetId === 'mirror'
+          ? [manager.getDuplicateConfig()]
+          : [settings.screens.find((s) => s.id === targetId)].filter(Boolean);
+
+        if (targets.length === 0) {
+          sendJson(res, 404, { ok: false, error: `Screen not found: ${targetId}` });
+          return;
+        }
+        for (const t of targets) {
+          manager._normalizeScreenSource(t);
+          if (typeof body.volume === 'number' && Number.isFinite(body.volume)) {
+            t.audioVolume = Math.max(0, Math.min(100, Math.round(body.volume)));
+            if (t.audioVolume > 0 && body.autoUnmute !== false && typeof body.muted !== 'boolean') {
+              t.audioMuted = false;
+            }
+          }
+          if (typeof body.muted === 'boolean') {
+            t.audioMuted = body.muted;
+          }
+        }
+        saveSettings(settings);
+        const controlMap = buildControlSnapshot();
+        tvCaster.broadcastJson({ type: 'screen-controls', screens: controlMap });
+        sendJson(res, 200, { ok: true, screens: controlMap });
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e.message });
+      }
+      return;
+    }
+
+    // ===== Presentation Logo Standby Screen Control (Per-Screen or All Screens + Custom Logo Upload) =====
+    const standbyScreenMatch = pathname.match(/^\/api\/standby\/screen\/(tv\d+|mirror|all)$/);
+    if (standbyScreenMatch && req.method === 'POST') {
+      try {
+        const targetId = standbyScreenMatch[1];
+        const body = await readJsonBody(req);
+        const nextStandby = Boolean(body.standby);
+        const controlMap = setScreenStandby(targetId, nextStandby);
+        if (!controlMap) {
+          sendJson(res, 404, { ok: false, error: `Screen not found: ${targetId}` });
+          return;
+        }
+        sendJson(res, 200, { ok: true, standby: nextStandby, screens: controlMap });
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e.message });
+      }
+      return;
+    }
+
+    if (pathname === '/api/standby/config' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const st = manager.getStandbyConfig();
+        if (typeof body.title === 'string') st.title = body.title.trim().slice(0, 120);
+        if (typeof body.subtitle === 'string') st.subtitle = body.subtitle.trim().slice(0, 160);
+        if (typeof body.showClock === 'boolean') st.showClock = body.showClock;
+        if (['executive', 'clean', 'dark'].includes(body.theme)) st.theme = body.theme;
+
+        if (body.resetLogo === true) {
+          st.logoUrl = '/standby-logo.png';
+          st.logoUpdatedAt = Date.now();
+        } else if (typeof body.logoDataUrl === 'string' && body.logoDataUrl.startsWith('data:image/')) {
+          const m = body.logoDataUrl.match(/^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,([A-Za-z0-9+/=\r\n]+)$/);
+          if (!m) {
+            sendJson(res, 400, { ok: false, error: 'รองรับเฉพาะไฟล์รูปภาพ PNG / JPG / WebP / SVG' });
+            return;
+          }
+          const extMap = { png: '.png', jpeg: '.jpg', jpg: '.jpg', webp: '.webp', 'svg+xml': '.svg' };
+          const ext = extMap[m[1]] || '.png';
+          const buf = Buffer.from(m[2], 'base64');
+          if (buf.length > 5 * 1024 * 1024) {
+            sendJson(res, 400, { ok: false, error: 'ไฟล์โลโก้ต้องมีขนาดไม่เกิน 5 MB' });
+            return;
+          }
+          const customName = `standby-logo-custom${ext}`;
+          fs.writeFileSync(path.join(PUBLIC_DIR, customName), buf);
+          st.logoUrl = `/${customName}`;
+          st.logoUpdatedAt = Date.now();
+        }
+
+        saveSettings(settings);
+        tvCaster.broadcastJson({ type: 'standby-config', standbyConfig: st });
+        sendJson(res, 200, { ok: true, standby: st });
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e.message });
+      }
       return;
     }
 
@@ -697,7 +1056,11 @@ async function main() {
           id: newId,
           name: (typeof body.name === 'string' && body.name.trim()) ? body.name.trim().slice(0, 32) : `TV ${nextNum}`,
           enabled: body.enabled !== false,
+          sourceType: body.sourceType === 'window' ? 'window' : 'display',
           displayIndex: typeof body.displayIndex === 'number' ? body.displayIndex : chosenDisp.index,
+          windowHwnd: typeof body.windowHwnd === 'string' ? body.windowHwnd.trim() : '',
+          windowTitle: typeof body.windowTitle === 'string' ? body.windowTitle.trim().slice(0, 160) : '',
+          windowProcess: typeof body.windowProcess === 'string' ? body.windowProcess.trim().slice(0, 80) : '',
           captureMode: body.captureMode || 'auto',
           width: Number(body.width) || chosenDisp.width || 1920,
           height: Number(body.height) || chosenDisp.height || 1080,
@@ -721,6 +1084,27 @@ async function main() {
     if (openBrowserMatch && req.method === 'POST') {
       const result = manager.openIsolatedBrowserForScreen(openBrowserMatch[1]);
       sendJson(res, result.ok ? 200 : 400, result);
+      return;
+    }
+
+    const sendWinMatch = pathname.match(/^\/api\/screens\/(tv\d+)\/send-window$/);
+    if (sendWinMatch && req.method === 'POST') {
+      try {
+        const screenId = sendWinMatch[1];
+        const body = await readJsonBody(req);
+        const result = await manager.sendWindowToScreen(screenId, body.hwnd);
+        // Automatically turn OFF standby logo once the window lands on the TV screen!
+        let controlMap = null;
+        if (result && result.ok) {
+          controlMap = setScreenStandby(screenId, false);
+        }
+        sendJson(res, result.ok ? 200 : 400, {
+          ...result,
+          screens: controlMap || buildControlSnapshot(),
+        });
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e.message });
+      }
       return;
     }
 
@@ -766,6 +1150,9 @@ async function main() {
       if (action === 'start') {
         await manager.refreshDisplays();
         screen.enabled = true;
+        if (screen.sourceType === 'window') {
+          await manager.resolveWindowForScreen(screenId, { restoreIfMinimized: true, moveToScreenDisplay: true });
+        }
         saveSettings(settings);
         manager.startScreen(screenId);
         sendJson(res, 200, { ok: true });
@@ -783,7 +1170,6 @@ async function main() {
       try {
         const body = await readJsonBody(req);
         if (typeof body.name === 'string') screen.name = body.name.slice(0, 32);
-        if (typeof body.displayIndex === 'number') screen.displayIndex = body.displayIndex;
         if (typeof body.captureMode === 'string') screen.captureMode = body.captureMode;
         if (typeof body.width === 'number') { screen.width = body.width; screen.manualQuality = true; }
         if (typeof body.height === 'number') { screen.height = body.height; screen.manualQuality = true; }
@@ -791,8 +1177,9 @@ async function main() {
         if (typeof body.bitrateKbps === 'number') { screen.bitrateKbps = body.bitrateKbps; screen.manualQuality = true; }
         if (typeof body.manualQuality === 'boolean') screen.manualQuality = body.manualQuality;
         if (typeof body.enabled === 'boolean') screen.enabled = body.enabled;
-        saveSettings(settings);
         await manager.refreshDisplays();
+        await applySourceConfig(screen, body, screenId);
+        saveSettings(settings);
         if (screen.enabled) {
           manager.startScreen(screenId);
         } else {
@@ -933,7 +1320,11 @@ async function main() {
       await manager.refreshDisplays();
       const dup = manager.getDuplicateConfig();
       dup.enabled = true;
-      if (dup.displayIndex >= manager.displays.length) dup.displayIndex = 0;
+      if (dup.sourceType === 'window') {
+        await manager.resolveWindowForScreen('mirror', { restoreIfMinimized: true, moveToScreenDisplay: true });
+      } else if (dup.displayIndex >= manager.displays.length) {
+        dup.displayIndex = 0;
+      }
       saveSettings(settings);
       manager.startScreen('mirror');
       sendJson(res, 200, { ok: true, duplicate: dup });
@@ -954,7 +1345,6 @@ async function main() {
         const body = await readJsonBody(req);
         const dup = manager.getDuplicateConfig();
         if (typeof body.name === 'string') dup.name = body.name.trim().slice(0, 40) || 'Duplicate';
-        if (typeof body.displayIndex === 'number') dup.displayIndex = body.displayIndex;
         if (typeof body.captureMode === 'string') dup.captureMode = body.captureMode;
         if (typeof body.width === 'number') { dup.width = body.width; dup.manualQuality = true; }
         if (typeof body.height === 'number') { dup.height = body.height; dup.manualQuality = true; }
@@ -967,8 +1357,9 @@ async function main() {
         }
         if (body.audioMode === 'system' || body.audioMode === 'display') dup.audioMode = body.audioMode;
         if (typeof body.enabled === 'boolean') dup.enabled = body.enabled;
-        saveSettings(settings);
         await manager.refreshDisplays();
+        await applySourceConfig(dup, body, 'mirror');
+        saveSettings(settings);
         if (dup.enabled) {
           manager.startScreen('mirror');
         } else {

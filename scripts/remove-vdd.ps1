@@ -1,4 +1,4 @@
-﻿# Completely remove Virtual Display Driver (MttVDD / IddSampleDriver) devices & driver packages
+# Completely remove Virtual Display Driver (MttVDD / IddSampleDriver) devices & driver packages
 $ErrorActionPreference = "Continue"
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)

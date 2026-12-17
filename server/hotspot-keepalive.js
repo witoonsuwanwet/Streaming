@@ -27,11 +27,36 @@ const { execFile } = require('child_process');
  *    they open :8090 / tv.lan) and receive 204 No Content forever so Android NEVER disconnects them!
  */
 const CONNECTIVITY_DOMAINS = [
+  // Google / Android / Android TV / Google TV
   'connectivitycheck.gstatic.com',
   'connectivitycheck.android.com',
+  'connectivitycheck.gvt1.com',
   'clients3.google.com',
   'clients1.google.com',
+  'clients2.google.com',
+  'clients4.google.com',
   'www.gstatic.com',
+  'gvt1.com',
+  // Xiaomi / Mi TV / Redmi / MIUI
+  'connect.rom.miui.com',
+  'connectivitycheck.miui.com',
+  // Samsung Tizen TV
+  'connectivity.samsung.com',
+  'cdn.samsungcloudsolution.com',
+  'osb-apps.samsungqbe.com',
+  'time.samsungcloudsolution.com',
+  // LG webOS TV
+  'lgtvonline.lge.com',
+  'ngfts.lge.com',
+  'snu.lge.com',
+  // TCL / Hisense / Huawei / Amazon Fire TV / Roku
+  'check.tclking.com',
+  'd3nos8xcj2r5gj.cloudfront.net',
+  'spectrum.s3.amazonaws.com',
+  'captive.roku.com',
+  'connectivitycheck.platform.hicloud.com',
+  'connectivitycheck.cbg-app.huawei.com',
+  // Apple / Windows / Firefox / Linux / Cloudflare
   'captive.apple.com',
   'www.apple.com',
   'www.msftconnecttest.com',
@@ -39,19 +64,31 @@ const CONNECTIVITY_DOMAINS = [
   'detectportal.firefox.com',
   'nmcheck.gnome.org',
   'networkcheck.kde.org',
-  'connectivity.samsung.com',
-  'd3nos8xcj2r5gj.cloudfront.net',
+  'cp.cloudflare.com',
+  // Short LAN aliases
   'tv.lan',
   'stream.lan',
   'lan.tv',
 ];
 
-// Minimal, browser-safe domains for Windows ICS hosts fallback (NEVER touches www.google.com / www.apple.com / msft!)
+// Minimal, browser-safe connectivity domains for Windows ICS hosts fallback (NEVER touches www.google.com / www.apple.com!)
 const ICS_HOSTS_DOMAINS = [
   'connectivitycheck.gstatic.com',
   'connectivitycheck.android.com',
+  'connectivitycheck.gvt1.com',
+  'www.gstatic.com',
   'clients3.google.com',
+  'clients1.google.com',
+  'clients4.google.com',
+  'connect.rom.miui.com',
+  'connectivity.samsung.com',
+  'lgtvonline.lge.com',
+  'snu.lge.com',
+  'check.tclking.com',
+  'd3nos8xcj2r5gj.cloudfront.net',
+  'connectivitycheck.platform.hicloud.com',
   'captive.apple.com',
+  'cp.cloudflare.com',
   'tv.lan',
   'lan.tv',
 ];
@@ -136,17 +173,17 @@ class HotspotKeepAlive {
     dnsPort = 53,
     httpPort = 80,
     httpsPort = 443,
-    captivePopup = true,
-    popupWindowMs = 8000,
-    maxPopupProbes = 2,
+    captivePopup = false,
+    popupWindowMs = 6000,
+    maxPopupProbes = 1,
     hostsFilePath = null,
-    bindPollMs = 1500,
+    bindPollMs = 500,
   } = {}) {
     this.appPort = appPort;
     this.dnsPort = dnsPort;
     this.httpPort = httpPort;
     this.httpsPort = httpsPort;
-    this.captivePopup = captivePopup !== false;
+    this.captivePopup = Boolean(captivePopup);
     this.popupWindowMs = popupWindowMs;
     this.maxPopupProbes = maxPopupProbes;
     this.hostsFilePath = hostsFilePath || getDefaultHostsPath();
@@ -168,6 +205,7 @@ class HotspotKeepAlive {
     this.httpsRejectActive = false;
     this.hostsInjected = false;
     this.waitingForIp = false;
+    this.probesServed = 0;
 
     this.clients = new Map(); // ip -> { firstSeenAt, lastSeenAt, probes, validated }
   }
@@ -196,8 +234,30 @@ class HotspotKeepAlive {
     this.clients.set(clean, cur);
   }
 
-  _shouldTriggerPortal(ip) {
+  _isTvProbeRequest(req, host) {
+    const ua = String((req.headers && req.headers['user-agent']) || '');
+    // Android TV / Google TV / Smart TV OS probes NEVER support captive portal popups;
+    // always return instant 204/200 so the TV never disconnects from offline Wi-Fi!
+    if (/Android.*TV|GoogleTV|BRAVIA|AFT|MIBOX|SHIELD|Tizen|Web0S|WebOS|MiTV|TCL|Hisense|SmartTV|Dalvik/i.test(ua)) {
+      return true;
+    }
+    if (
+      host.includes('miui.com') ||
+      host.includes('samsung') ||
+      host.includes('lge.com') ||
+      host.includes('tclking') ||
+      host.includes('cloudfront.net') ||
+      host.includes('roku.com') ||
+      host.includes('hicloud.com')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  _shouldTriggerPortal(ip, req = null, host = '') {
     if (!this.captivePopup || !ip) return false;
+    if (req && this._isTvProbeRequest(req, host)) return false;
     const now = Date.now();
     let st = this.clients.get(ip);
     // Reset stale entry after 15 minutes so a reconnecting device can see the popup again
@@ -399,27 +459,65 @@ class HotspotKeepAlive {
           return;
         }
 
-        // Android / Android TV / ChromeOS connectivity checks
-        const isAndroidCheck =
+        // Android / Android TV / Google TV / Xiaomi / Fire TV / Huawei / Cloudflare 204 probes
+        const is204Check =
           urlPath === '/generate_204' ||
           urlPath === '/gen_204' ||
+          urlPath === '/204' ||
+          urlPath === '/generate204' ||
+          urlPath === '/blank.html' ||
           urlPath === '/check_network_status.txt' ||
           urlPath === '/mobile/status.php' ||
           host.includes('connectivitycheck') ||
+          host.includes('www.gstatic.com') ||
+          host.includes('clients1.google') ||
+          host.includes('clients2.google') ||
           host.includes('clients3.google') ||
-          host.includes('clients1.google');
+          host.includes('clients4.google') ||
+          host.includes('gvt1.com') ||
+          host.includes('miui.com') ||
+          host.includes('tclking.com') ||
+          host.includes('cloudfront.net') ||
+          host.includes('cp.cloudflare.com');
 
-        if (isAndroidCheck) {
-          if (this._shouldTriggerPortal(clientIp)) {
+        if (is204Check) {
+          this.probesServed++;
+          if (this._shouldTriggerPortal(clientIp, req, host)) {
             res.writeHead(302, {
-              'Cache-Control': 'no-store',
+              'Cache-Control': 'no-store, no-cache',
+              Connection: 'close',
               Location: `http://${this.bindIp}/portal`,
             });
             res.end();
             return;
           }
-          res.writeHead(204, { 'Cache-Control': 'no-store' });
+          res.writeHead(204, {
+            'Cache-Control': 'no-store, no-cache',
+            Connection: 'close',
+            'X-Android-Captive-Portal': 'pass',
+          });
           res.end();
+          return;
+        }
+
+        // Samsung Tizen TV / LG webOS TV / Roku HTTP 200 connectivity checks
+        const isSmartTv200Check =
+          host.includes('samsung.com') ||
+          host.includes('samsungcloudsolution') ||
+          host.includes('samsungqbe') ||
+          host.includes('lge.com') ||
+          host.includes('roku.com');
+
+        if (isSmartTv200Check) {
+          this.probesServed++;
+          const body = 'OK';
+          res.writeHead(200, {
+            'Content-Type': 'text/plain',
+            'Cache-Control': 'no-store, no-cache',
+            Connection: 'close',
+            'Content-Length': Buffer.byteLength(body),
+          });
+          res.end(body);
           return;
         }
 
@@ -430,7 +528,8 @@ class HotspotKeepAlive {
           host.includes('captive.apple.com');
 
         if (isAppleCheck) {
-          if (this._shouldTriggerPortal(clientIp)) {
+          this.probesServed++;
+          if (this._shouldTriggerPortal(clientIp, req, host)) {
             const html = this._renderPortalHtml();
             res.writeHead(200, {
               'Content-Type': 'text/html; charset=utf-8',
@@ -493,8 +592,16 @@ class HotspotKeepAlive {
     if (!this.httpsPort || this.httpsSrv || this.httpsRejectActive) return;
     try {
       const srv = net.createServer((socket) => {
-        // Immediately close/reset incoming HTTPS connectivity probe so Android does NOT hang 20s waiting on TLS!
-        try { socket.destroy(); } catch {}
+        // Send immediate TCP RST so Android 10–14 / Google TV parallel HTTPS probes settle in <1ms
+        // while HTTP /generate_204 returns 204 No Content (prevents 20s TLS stall & Wi-Fi kick!)
+        try {
+          socket.setNoDelay(true);
+          if (typeof socket.resetAndDestroy === 'function') {
+            socket.resetAndDestroy();
+          } else {
+            socket.destroy();
+          }
+        } catch {}
       });
       this.httpsSrv = srv;
       srv.on('error', () => {
@@ -580,6 +687,8 @@ class HotspotKeepAlive {
       httpError: this.httpError,
       httpsRejectActive: this.httpsRejectActive,
       captivePopup: this.captivePopup,
+      tvSafeMode: !this.captivePopup,
+      probesServed: this.probesServed,
     };
   }
 }

@@ -10,6 +10,9 @@ if %errorlevel% neq 0 (
     exit /b
 )
 
+:: Disable CMD QuickEdit Mode so clicking inside this console window never freezes the server ("Select ...")
+powershell -NoProfile -Command "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class C { [DllImport(\"kernel32.dll\")] public static extern IntPtr GetStdHandle(int n); [DllImport(\"kernel32.dll\")] public static extern bool GetConsoleMode(IntPtr h, out uint m); [DllImport(\"kernel32.dll\")] public static extern bool SetConsoleMode(IntPtr h, uint m); }'; $h = [C]::GetStdHandle(-10); [uint32]$m = 0; if ([C]::GetConsoleMode($h, [ref]$m)) { [void][C]::SetConsoleMode($h, ($m -band (-bnot 0x40)) -bor 0x80) }" >nul 2>&1
+
 :: Prefer bundled portable bin\node.exe so target PCs do NOT need Node.js installed
 if exist "%~dp0bin\node.exe" (
     set "NODE_BIN=%~dp0bin\node.exe"
@@ -23,6 +26,11 @@ if %errorlevel% neq 0 (
     netsh advfirewall firewall add rule name="LAN Extend TV - Web (TCP 8090)" dir=in action=allow protocol=TCP localport=8090 profile=any >nul 2>&1
     netsh advfirewall firewall add rule name="LAN Extend TV - WebRTC (UDP 8189)" dir=in action=allow protocol=UDP localport=8189 profile=any >nul 2>&1
     netsh advfirewall firewall add rule name="LAN Extend TV - WebRTC (TCP 8189)" dir=in action=allow protocol=TCP localport=8189 profile=any >nul 2>&1
+)
+netsh advfirewall firewall show rule name="LAN Extend TV - WebRTC Fallback (UDP 8189-8199)" >nul 2>&1
+if %errorlevel% neq 0 (
+    netsh advfirewall firewall add rule name="LAN Extend TV - WebRTC Fallback (UDP 8189-8199)" dir=in action=allow protocol=UDP localport=8189-8199 profile=any >nul 2>&1
+    netsh advfirewall firewall add rule name="LAN Extend TV - WebRTC Fallback (TCP 8189-8199)" dir=in action=allow protocol=TCP localport=8189-8199 profile=any >nul 2>&1
 )
 netsh advfirewall firewall show rule name="LAN Extend TV - mDNS (UDP 5353)" >nul 2>&1
 if %errorlevel% neq 0 (
@@ -95,7 +103,8 @@ echo.
 echo ======================================================
 echo   Stopping any previous LAN Extend TV instance...
 echo ======================================================
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and (($_.Name -eq 'node.exe' -and ($_.CommandLine -like '*server\index.js*' -or $_.CommandLine -like '*server/index.js*')) -or ($_.Name -eq 'powershell.exe' -and $_.CommandLine -like '*offline-hotspot.ps1*') -or $_.Name -eq 'mediamtx.exe' -or $_.Name -eq 'webrtc-engine.exe' -or $_.Name -eq 'input-agent.exe' -or $_.Name -eq 'audio-capture.exe' -or $_.Name -eq 'cloudflared.exe') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and (($_.Name -eq 'node.exe' -and ($_.CommandLine -like '*server\index.js*' -or $_.CommandLine -like '*server/index.js*')) -or ($_.Name -eq 'powershell.exe' -and $_.CommandLine -like '*offline-hotspot.ps1*') -or ($_.Name -eq 'ffmpeg.exe' -and ($_.CommandLine -like '*127.0.0.1:88*' -or $_.CommandLine -like '*127.0.0.1:8090*'))) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+taskkill /F /T /IM webrtc-engine.exe /IM mediamtx.exe /IM audio-capture.exe /IM input-agent.exe /IM vdd-helper.exe /IM cloudflared.exe >nul 2>&1
 timeout /t 1 /nobreak >nul
 
 echo ======================================================

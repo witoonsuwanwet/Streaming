@@ -29,6 +29,11 @@ var (
 	procSetDpiAwarenessCtx     = user32.NewProc("SetProcessDpiAwarenessContext")
 	procEnumWindows            = user32.NewProc("EnumWindows")
 	procEnumChildWindows       = user32.NewProc("EnumChildWindows")
+	procFindWindowExW          = user32.NewProc("FindWindowExW")
+	procGetDesktopWindow       = user32.NewProc("GetDesktopWindow")
+	procGetAncestor            = user32.NewProc("GetAncestor")
+	procMonitorFromWindow      = user32.NewProc("MonitorFromWindow")
+	procGetMonitorInfoW        = user32.NewProc("GetMonitorInfoW")
 	procIsWindowVisible        = user32.NewProc("IsWindowVisible")
 	procIsIconic               = user32.NewProc("IsIconic")
 	procGetWindowRect          = user32.NewProc("GetWindowRect")
@@ -85,6 +90,13 @@ type AUDIOCLIENT_ACTIVATION_PARAMS struct {
 
 type RECT struct {
 	Left, Top, Right, Bottom int32
+}
+
+type MONITORINFO struct {
+	CbSize    uint32
+	RcMonitor RECT
+	RcWork    RECT
+	DwFlags   uint32
 }
 
 type PROCESSENTRY32W struct {
@@ -147,8 +159,15 @@ const (
 	DWMWA_CLOAKED                              = 14
 	GWL_EXSTYLE                                = ^uintptr(19) // -20
 	WS_EX_TOOLWINDOW                           = 0x00000080
+	GA_ROOT                                    = 2
+	MONITOR_DEFAULTTONULL                      = 0
+	AUDCLNT_S_BUFFER_EMPTY                     = 0x08890001
 	TH32CS_SNAPPROCESS                         = 0x00000002
 )
+
+func hrFailed(hr uintptr) bool {
+	return int32(uint32(hr)) < 0
+}
 
 func vtable(obj uintptr, idx uintptr) uintptr {
 	vt := *(*uintptr)(unsafe.Pointer(obj))
@@ -357,6 +376,8 @@ type pidCapturer struct {
 	capClient   uintptr
 	fifo        []int16 // interleaved L,R 48kHz PCM samples
 	peak        int32
+	lastAudioAt time.Time
+	missCount   int
 }
 
 type pidInfo struct {
@@ -477,7 +498,7 @@ func (c *pidCapturer) drainIntoFifo() bool {
 	for {
 		var pktFrames uint32
 		hr, _, _ := syscall.SyscallN(vtable(c.capClient, 5), c.capClient, uintptr(unsafe.Pointer(&pktFrames)))
-		if hr != 0 {
+		if hrFailed(hr) {
 			return false
 		}
 		if pktFrames == 0 {
@@ -494,10 +515,10 @@ func (c *pidCapturer) drainIntoFifo() bool {
 			uintptr(unsafe.Pointer(&flags)),
 			0, 0,
 		)
-		if hr != 0 {
+		if hrFailed(hr) {
 			return false
 		}
-		if numFrames == 0 {
+		if uint32(hr) == AUDCLNT_S_BUFFER_EMPTY || numFrames == 0 {
 			return true
 		}
 
@@ -519,6 +540,9 @@ func (c *pidCapturer) drainIntoFifo() bool {
 				}
 				if av > c.peak {
 					c.peak = av
+				}
+				if av > 15 {
+					c.lastAudioAt = time.Now()
 				}
 				c.fifo = append(c.fifo, s)
 			}
@@ -576,27 +600,204 @@ type scanCtx struct {
 	selfPid        uint32
 	names          map[uint32]string
 	rawPids        map[uint32]bool
+	otherPids      map[uint32]bool
+	seenHwnd       map[uintptr]bool
+	childTarget    map[uint32]bool
 }
 
 var (
-	enumOnce    sync.Once
-	enumWinCb   uintptr
-	enumChildCb uintptr
-	curScan     *scanCtx
+	enumOnce         sync.Once
+	enumWinCb        uintptr
+	enumChildCb      uintptr
+	enumDeskChildCb  uintptr
+	clsAppFrameUTF16 *uint16
+	clsCoreWinUTF16  *uint16
+	curScan          *scanCtx
 )
+
+func isIgnoredAudioExe(exe string) bool {
+	switch exe {
+	case "explorer.exe", "ffmpeg.exe", "webrtc-engine.exe", "audio-capture.exe",
+		"input-agent.exe", "vdd-helper.exe", "nvidia share.exe",
+		"textinputhost.exe", "searchhost.exe", "startmenuexperiencehost.exe",
+		"shellexperiencehost.exe", "lockapp.exe", "shellhost.exe", "applicationframehost.exe":
+		return true
+	}
+	return false
+}
+
+func collectUwpChildPids(ctx *scanCtx, frameHwnd uintptr, hostPid uint32, targetMap map[uint32]bool) {
+	added := false
+	addIfValid := func(ch uintptr) {
+		var cpid uint32
+		procGetWindowThreadProcId.Call(ch, uintptr(unsafe.Pointer(&cpid)))
+		if cpid != 0 && cpid != hostPid && cpid != ctx.selfPid && !isIgnoredAudioExe(ctx.names[cpid]) {
+			targetMap[cpid] = true
+			added = true
+		}
+	}
+
+	// 1. FindWindowExW works even when ApplicationFrameWindow is in Z-order band 8 (fullscreen UWP Media Player / Movies & TV!),
+	//    whereas EnumChildWindows(frameHwnd) returns 0 children on band 8 windows in Windows 11!
+	var child uintptr
+	for guard := 0; guard < 32; guard++ {
+		child, _, _ = procFindWindowExW.Call(frameHwnd, child, uintptr(unsafe.Pointer(clsCoreWinUTF16)), 0)
+		if child == 0 {
+			break
+		}
+		addIfValid(child)
+	}
+	if !added {
+		child = 0
+		for guard := 0; guard < 64; guard++ {
+			child, _, _ = procFindWindowExW.Call(frameHwnd, child, 0, 0)
+			if child == 0 {
+				break
+			}
+			addIfValid(child)
+		}
+	}
+	// 2. Fallback to EnumChildWindows for nested WinUI/XAML child windows on desktop band
+	if !added {
+		ctx.childTarget = targetMap
+		procEnumChildWindows.Call(frameHwnd, enumChildCb, uintptr(hostPid))
+		ctx.childTarget = nil
+	}
+}
+
+func inspectTopWindow(ctx *scanCtx, hwnd uintptr) {
+	if ctx == nil || hwnd == 0 || ctx.seenHwnd[hwnd] {
+		return
+	}
+	ctx.seenHwnd[hwnd] = true
+
+	vis, _, _ := procIsWindowVisible.Call(hwnd)
+	if vis == 0 {
+		return
+	}
+	iconic, _, _ := procIsIconic.Call(hwnd)
+	if iconic != 0 {
+		return
+	}
+	var cloaked uint32
+	procDwmGetWindowAttribute.Call(hwnd, DWMWA_CLOAKED, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked))
+	if cloaked != 0 {
+		return
+	}
+
+	var rc RECT
+	ok, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+	if ok == 0 {
+		return
+	}
+	w := rc.Right - rc.Left
+	h := rc.Bottom - rc.Top
+	if w < 80 || h < 60 {
+		return
+	}
+
+	// Allow large fullscreen/video overlay windows even when marked WS_EX_TOOLWINDOW
+	// (e.g. UWP CoreWindow fullscreen, VLC, PotPlayer, MPC-HC, browser HTML5 fullscreen / PiP)
+	exStyle, _, _ := procGetWindowLongW.Call(hwnd, GWL_EXSTYLE)
+	if (exStyle&WS_EX_TOOLWINDOW) != 0 && (w < 480 || h < 270) {
+		return
+	}
+
+	cls := getClassName(hwnd)
+	if cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" ||
+		cls == "EdgeUiInputTopWndClass" || cls == "ThumbnailDeviceHelperWnd" {
+		return
+	}
+
+	var pid uint32
+	procGetWindowThreadProcId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if pid == 0 || pid == ctx.selfPid {
+		return
+	}
+
+	exe := ctx.names[pid]
+	isUwpFrame := exe == "applicationframehost.exe" || cls == "ApplicationFrameWindow"
+	if !isUwpFrame && isIgnoredAudioExe(exe) {
+		return
+	}
+	// Skip Explorer shell ApplicationFrameWindow placeholders (not real hosted UWP apps)
+	if cls == "ApplicationFrameWindow" && exe == "explorer.exe" {
+		return
+	}
+
+	// Assign window to THIS monitor if its center is inside the rect, it covers >= 60% of the rect,
+	// or Windows' MonitorFromWindow directly matches this full monitor rect.
+	cx := (rc.Left + rc.Right) / 2
+	cy := (rc.Top + rc.Bottom) / 2
+	onThisMonitor := cx >= ctx.rx && cx < ctx.rx+ctx.rw && cy >= ctx.ry && cy < ctx.ry+ctx.rh
+	if !onThisMonitor {
+		ix1 := rc.Left
+		if ix1 < ctx.rx {
+			ix1 = ctx.rx
+		}
+		iy1 := rc.Top
+		if iy1 < ctx.ry {
+			iy1 = ctx.ry
+		}
+		ix2 := rc.Right
+		if ix2 > ctx.rx+ctx.rw {
+			ix2 = ctx.rx + ctx.rw
+		}
+		iy2 := rc.Bottom
+		if iy2 > ctx.ry+ctx.rh {
+			iy2 = ctx.ry + ctx.rh
+		}
+		if ix2 > ix1 && iy2 > iy1 {
+			interArea := int64(ix2-ix1) * int64(iy2-iy1)
+			monArea := int64(ctx.rw) * int64(ctx.rh)
+			if monArea > 0 && interArea*100 >= monArea*60 {
+				onThisMonitor = true
+			}
+		}
+	}
+	if !onThisMonitor && ctx.rw >= 640 && ctx.rh >= 360 {
+		hMon, _, _ := procMonitorFromWindow.Call(hwnd, MONITOR_DEFAULTTONULL)
+		if hMon != 0 {
+			var mi MONITORINFO
+			mi.CbSize = uint32(unsafe.Sizeof(mi))
+			mOk, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
+			if mOk != 0 &&
+				mi.RcMonitor.Left == ctx.rx && mi.RcMonitor.Top == ctx.ry &&
+				(mi.RcMonitor.Right-mi.RcMonitor.Left) == ctx.rw &&
+				(mi.RcMonitor.Bottom-mi.RcMonitor.Top) == ctx.rh {
+				onThisMonitor = true
+			}
+		}
+	}
+
+	targetMap := ctx.otherPids
+	if onThisMonitor {
+		targetMap = ctx.rawPids
+	}
+
+	if isUwpFrame {
+		collectUwpChildPids(ctx, hwnd, pid, targetMap)
+		return
+	}
+
+	targetMap[pid] = true
+}
 
 func initEnumCallbacks() {
 	enumOnce.Do(func() {
+		clsAppFrameUTF16, _ = syscall.UTF16PtrFromString("ApplicationFrameWindow")
+		clsCoreWinUTF16, _ = syscall.UTF16PtrFromString("Windows.UI.Core.CoreWindow")
+
 		enumChildCb = syscall.NewCallback(func(childHwnd, lparam uintptr) uintptr {
 			ctx := curScan
-			if ctx == nil {
+			if ctx == nil || ctx.childTarget == nil {
 				return 0
 			}
 			var cpid uint32
 			procGetWindowThreadProcId.Call(childHwnd, uintptr(unsafe.Pointer(&cpid)))
 			parentPid := uint32(lparam)
-			if cpid != 0 && cpid != parentPid && cpid != ctx.selfPid {
-				ctx.rawPids[cpid] = true
+			if cpid != 0 && cpid != parentPid && cpid != ctx.selfPid && !isIgnoredAudioExe(ctx.names[cpid]) {
+				ctx.childTarget[cpid] = true
 			}
 			return 1
 		})
@@ -606,83 +807,67 @@ func initEnumCallbacks() {
 			if ctx == nil {
 				return 0
 			}
-			vis, _, _ := procIsWindowVisible.Call(hwnd)
-			if vis == 0 {
-				return 1
-			}
-			iconic, _, _ := procIsIconic.Call(hwnd)
-			if iconic != 0 {
-				return 1
-			}
-			var cloaked uint32
-			procDwmGetWindowAttribute.Call(hwnd, DWMWA_CLOAKED, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked))
-			if cloaked != 0 {
-				return 1
-			}
-			exStyle, _, _ := procGetWindowLongW.Call(hwnd, GWL_EXSTYLE)
-			if (exStyle & WS_EX_TOOLWINDOW) != 0 {
-				return 1
-			}
+			inspectTopWindow(ctx, hwnd)
+			return 1
+		})
 
-			var rc RECT
-			ok, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
-			if ok == 0 {
-				return 1
+		enumDeskChildCb = syscall.NewCallback(func(childHwnd, lparam uintptr) uintptr {
+			ctx := curScan
+			if ctx == nil {
+				return 0
 			}
-			w := rc.Right - rc.Left
-			h := rc.Bottom - rc.Top
-			if w < 80 || h < 60 {
-				return 1
+			root, _, _ := procGetAncestor.Call(childHwnd, GA_ROOT)
+			if root != 0 && !ctx.seenHwnd[root] {
+				inspectTopWindow(ctx, root)
 			}
-
-			// Assign each window to the single monitor containing its center point
-			cx := (rc.Left + rc.Right) / 2
-			cy := (rc.Top + rc.Bottom) / 2
-			if cx < ctx.rx || cx >= ctx.rx+ctx.rw || cy < ctx.ry || cy >= ctx.ry+ctx.rh {
-				return 1
-			}
-
-			cls := getClassName(hwnd)
-			if cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
-				return 1
-			}
-
-			var pid uint32
-			procGetWindowThreadProcId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-			if pid == 0 || pid == ctx.selfPid {
-				return 1
-			}
-
-			exe := ctx.names[pid]
-			if exe == "explorer.exe" || exe == "ffmpeg.exe" || exe == "webrtc-engine.exe" || exe == "audio-capture.exe" || exe == "input-agent.exe" {
-				return 1
-			}
-
-			if exe == "applicationframehost.exe" {
-				procEnumChildWindows.Call(hwnd, enumChildCb, uintptr(pid))
-				return 1
-			}
-
-			ctx.rawPids[pid] = true
 			return 1
 		})
 	})
 }
 
-func findPidsOnRect(rx, ry, rw, rh int32) []pidInfo {
+func scanPidsForRect(rx, ry, rw, rh int32) ([]pidInfo, map[uint32]bool, map[uint32]string) {
 	initEnumCallbacks()
 	parents, names := snapshotParentMap()
 	curScan = &scanCtx{
-		rx:      rx,
-		ry:      ry,
-		rw:      rw,
-		rh:      rh,
-		selfPid: uint32(os.Getpid()),
-		names:   names,
-		rawPids: make(map[uint32]bool),
+		rx:        rx,
+		ry:        ry,
+		rw:        rw,
+		rh:        rh,
+		selfPid:   uint32(os.Getpid()),
+		names:     names,
+		rawPids:   make(map[uint32]bool),
+		otherPids: make(map[uint32]bool),
+		seenHwnd:  make(map[uintptr]bool, 128),
 	}
+	// Pass 1: Standard desktop band (ZBID_DESKTOP) top-level windows
 	procEnumWindows.Call(enumWinCb, 0)
+
+	// Pass 2: Immersive Z-order band windows (e.g. band=8 fullscreen Windows 11 Media Player / Movies & TV!)
+	// Windows 11 EnumWindows() silently skips band>1 windows, while FindWindowExW finds them across all bands.
+	var cur uintptr
+	for guard := 0; guard < 64; guard++ {
+		cur, _, _ = procFindWindowExW.Call(0, cur, uintptr(unsafe.Pointer(clsAppFrameUTF16)), 0)
+		if cur == 0 {
+			break
+		}
+		inspectTopWindow(curScan, cur)
+	}
+	cur = 0
+	for guard := 0; guard < 64; guard++ {
+		cur, _, _ = procFindWindowExW.Call(0, cur, uintptr(unsafe.Pointer(clsCoreWinUTF16)), 0)
+		if cur == 0 {
+			break
+		}
+		inspectTopWindow(curScan, cur)
+	}
+
+	// Pass 3: Catch any other non-UWP fullscreen class promoted above ZBID_DESKTOP via desktop child roots
+	if desk, _, _ := procGetDesktopWindow.Call(); desk != 0 {
+		procEnumChildWindows.Call(desk, enumDeskChildCb, 0)
+	}
+
 	rawPids := curScan.rawPids
+	otherPids := curScan.otherPids
 	curScan = nil
 
 	// Deduplicate descendants so INCLUDE_TARGET_PROCESS_TREE never double-captures the same audio
@@ -704,7 +889,12 @@ func findPidsOnRect(rx, ry, rw, rh int32) []pidInfo {
 			finalPids = append(finalPids, pidInfo{Pid: pid, Exe: names[pid]})
 		}
 	}
-	return finalPids
+	return finalPids, otherPids, names
+}
+
+func findPidsOnRect(rx, ry, rw, rh int32) []pidInfo {
+	pids, _, _ := scanPidsForRect(rx, ry, rw, rh)
+	return pids
 }
 
 func runScreenProcessLoopback(rx, ry, rw, rh int32) {
@@ -733,15 +923,46 @@ func runScreenProcessLoopback(rx, ry, rw, rh int32) {
 	}
 
 	syncPids := func() bool {
-		wantedList := findPidsOnRect(rx, ry, rw, rh)
+		wantedList, otherPids, aliveNames := scanPidsForRect(rx, ry, rw, rh)
 		wanted := make(map[uint32]string, len(wantedList))
 		for _, info := range wantedList {
 			wanted[info.Pid] = info.Exe
 		}
 		changed := false
-		// Stop capturers for windows that closed or moved to another monitor
+		now := time.Now()
+		// Stop capturers only when the process exited, moved visibly to ANOTHER monitor,
+		// or disappeared without producing audio past the fullscreen-transition grace period.
 		for pid, c := range capturers {
-			if _, ok := wanted[pid]; !ok {
+			if _, ok := wanted[pid]; ok {
+				c.missCount = 0
+				continue
+			}
+			_, stillAlive := aliveNames[pid]
+			movedToOther := otherPids[pid]
+			if !stillAlive {
+				c.stop()
+				delete(capturers, pid)
+				changed = true
+				continue
+			}
+			if movedToOther {
+				// Require 2 consecutive scans (~900ms) before dropping a multi-window process
+				// so momentary 1-frame fullscreen transitions never cut audio.
+				c.missCount++
+				if c.missCount >= 2 {
+					c.stop()
+					delete(capturers, pid)
+					changed = true
+				}
+				continue
+			}
+			// Still alive and NOT on any other monitor (e.g. video fullscreen transition / UWP fullscreen / exclusive DirectX)
+			if !c.lastAudioAt.IsZero() && now.Sub(c.lastAudioAt) < 4*time.Second {
+				c.missCount = 0
+				continue
+			}
+			c.missCount++
+			if c.missCount >= 6 {
 				c.stop()
 				delete(capturers, pid)
 				changed = true

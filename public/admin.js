@@ -48,9 +48,99 @@
   const toastEl = document.getElementById('toast');
 
   let lastState = null;
+  let cachedWindows = [];
   let renderedSignature = '';
   const openDrawers = new Set();
+  const draftWindowPicker = new Set(); // screenIds ('mirror', 'tv1'...) where user clicked "เลือกหน้าต่างโปรแกรม" before picking a window
   let toastTimer = null;
+
+  function escapeHtml(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatSourceSummary(cfg, displays = []) {
+    if (!cfg) return '';
+    if (cfg.sourceType === 'window') {
+      if (cfg.windowTitle || cfg.windowProcess) {
+        const proc = cfg.windowProcess ? `[${cfg.windowProcess}] ` : '';
+        const t = cfg.windowTitle || cfg.windowHwnd || 'หน้าต่างโปรแกรม';
+        return `หน้าต่าง: ${proc}${t}`;
+      }
+      return 'หน้าต่าง: ยังไม่เลือก';
+    }
+    const d = displays[Number(cfg.displayIndex) || 0] || displays[0];
+    return d ? `ทั้งจอ: ${d.label}` : `ทั้งจอ: Display ${cfg.displayIndex || 0}`;
+  }
+
+  function buildWindowOptionsHtml(windows, selectedHwnd = '', selectedTitle = '', selectedProcess = '') {
+    const normSel = (selectedHwnd || '').toUpperCase();
+    const list = Array.isArray(windows) ? windows : [];
+    const opts = ['<option value="">— เลือกหน้าต่างโปรแกรมที่เปิดอยู่ —</option>'];
+    let matched = false;
+    for (const w of list) {
+      const hwnd = (w.hwnd || '').toUpperCase();
+      if (normSel && hwnd === normSel) matched = true;
+      opts.push(`<option value="${escapeHtml(w.hwnd)}">${escapeHtml(w.label || w.title)}</option>`);
+    }
+    if (!matched && (selectedHwnd || selectedTitle)) {
+      const fallbackVal = selectedHwnd || '__missing__';
+      const proc = selectedProcess ? `[${selectedProcess}] ` : '';
+      opts.push(`<option value="${escapeHtml(fallbackVal)}">(ไม่พบหน้าต่างนี้) ${escapeHtml(proc + (selectedTitle || selectedHwnd))}</option>`);
+    }
+    return opts.join('');
+  }
+
+  let lastWindowsRefreshAt = 0;
+  let windowsRefreshInFlight = null;
+
+  async function refreshWindowsList(showToast = false, minIntervalMs = 0) {
+    const now = Date.now();
+    if (!showToast && minIntervalMs > 0 && now - lastWindowsRefreshAt < minIntervalMs) {
+      return cachedWindows;
+    }
+    if (windowsRefreshInFlight) return windowsRefreshInFlight;
+
+    windowsRefreshInFlight = (async () => {
+      try {
+        const res = await fetch('/api/windows', { cache: 'no-store' });
+        const data = await res.json();
+        lastWindowsRefreshAt = Date.now();
+        if (data && Array.isArray(data.windows)) {
+          cachedWindows = data.windows;
+          if (lastState) {
+            lastState.windows = cachedWindows;
+            if (Array.isArray(data.displays) && data.displays.length) {
+              lastState.displays = data.displays;
+            }
+            updateDuplicateCard(lastState);
+            updateCardsLive(lastState.screens || [], lastState.displays || []);
+          }
+          if (showToast) {
+            toast(`พบหน้าต่างโปรแกรมที่เปิดอยู่ ${cachedWindows.length} หน้าต่าง`);
+          }
+        }
+        return cachedWindows;
+      } catch {
+        if (showToast) toast('โหลดรายการหน้าต่างไม่สำเร็จ', true);
+        return cachedWindows;
+      } finally {
+        windowsRefreshInFlight = null;
+      }
+    })();
+
+    return windowsRefreshInFlight;
+  }
+
+  // Automatically pick up newly opened apps (e.g. Media Player, Chrome, VLC) when returning to Admin tab
+  window.addEventListener('focus', () => refreshWindowsList(false, 1500));
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refreshWindowsList(false, 1500);
+  });
 
   function toast(msg, isErr = false) {
     toastEl.textContent = msg;
@@ -88,6 +178,7 @@
       Object.entries(tabPanels).forEach(([k, el]) => {
         if (el) el.classList.toggle('hidden', k !== target);
       });
+      if (target === 'cast') refreshWindowsList(false);
     });
   });
 
@@ -130,6 +221,8 @@
   function renderCastLists(browserTvs, discoveredTvs, screens, runtimeMode = 'extend') {
     const totalTvs = (browserTvs ? browserTvs.length : 0) + (discoveredTvs ? discoveredTvs.length : 0);
     tabTvCount.textContent = String(totalTvs);
+    const displays = (lastState && lastState.displays) || [];
+    const dupCfg = lastState && lastState.duplicate;
 
     if (browserTvList) {
       if (!browserTvs || browserTvs.length === 0) {
@@ -140,28 +233,48 @@
             const extBtns = runtimeMode === 'duplicate'
               ? ''
               : screens
-                  .map((s) => `<button class="btn sm push-cast-btn ${tv.currentScreen === s.id ? 'primary' : 'ghost'}" data-sid="${tv.sessionId}" data-screen="${s.id}">${s.id.toUpperCase()}</button>`)
+                  .map((s) => {
+                    const tip = formatSourceSummary(s, displays);
+                    return `<button class="btn sm push-cast-btn ${tv.currentScreen === s.id ? 'primary' : 'ghost'}" data-sid="${escapeHtml(tv.sessionId)}" data-screen="${escapeHtml(s.id)}" title="${escapeHtml(tip)}">${escapeHtml(s.id.toUpperCase())}</button>`;
+                  })
                   .join('');
-            const dupBtn = `<button class="btn sm push-cast-btn ${tv.currentScreen === 'mirror' ? 'primary' : 'ghost'}" data-sid="${tv.sessionId}" data-screen="mirror">Duplicate</button>`;
+            const dupTip = formatSourceSummary(dupCfg, displays);
+            const dupBtn = `<button class="btn sm push-cast-btn ${tv.currentScreen === 'mirror' ? 'primary' : 'ghost'}" data-sid="${escapeHtml(tv.sessionId)}" data-screen="mirror" title="${escapeHtml(dupTip)}">Duplicate</button>`;
+            const curCfg = tv.currentScreen === 'mirror'
+              ? dupCfg
+              : screens.find((s) => s.id === tv.currentScreen);
+            const curSrcNote = curCfg ? ` · ${formatSourceSummary(curCfg, displays)}` : '';
             const curLabel = tv.currentScreen === 'mirror'
-              ? 'กำลังเปิด DUPLICATE'
+              ? `กำลังเปิด DUPLICATE${curSrcNote}`
               : tv.currentScreen
-              ? `กำลังเปิด ${tv.currentScreen.toUpperCase()}`
+              ? `กำลังเปิด ${tv.currentScreen.toUpperCase()}${curSrcNote}`
               : 'สแตนด์บาย';
             return `
             <div class="list-item">
               <div class="list-item-row">
-                <strong>${tv.deviceLabel} <span class="mono muted">${tv.ip}</span></strong>
-                <span class="muted">${curLabel}</span>
+                <strong>${escapeHtml(tv.deviceLabel)} <span class="mono muted">${escapeHtml(tv.ip)}</span></strong>
+                <span class="muted" style="max-width:55%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(curLabel)}">${escapeHtml(curLabel)}</span>
               </div>
               <div class="btn-row">
+                <button class="btn sm primary open-cast-picker-btn" data-kind="browser" data-sid="${escapeHtml(tv.sessionId)}" data-label="${escapeHtml(tv.deviceLabel)} (${escapeHtml(tv.ip)})" data-cur="${escapeHtml(tv.currentScreen || '')}">เลือกจอ / หน้าต่างที่จะ Cast</button>
                 ${dupBtn}
                 ${extBtns}
-                <button class="btn sm danger-ghost push-cast-btn" data-sid="${tv.sessionId}" data-screen="">หยุด</button>
+                <button class="btn sm danger-ghost push-cast-btn" data-sid="${escapeHtml(tv.sessionId)}" data-screen="">หยุด</button>
               </div>
             </div>`;
           })
           .join('');
+
+        browserTvList.querySelectorAll('.open-cast-picker-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            openCastPickerModal({
+              kind: 'browser',
+              sessionId: btn.dataset.sid,
+              label: btn.dataset.label,
+              currentScreen: btn.dataset.cur || '',
+            });
+          });
+        });
 
         browserTvList.querySelectorAll('.push-cast-btn').forEach((btn) => {
           btn.addEventListener('click', async () => {
@@ -183,21 +296,40 @@
         lanTvList.innerHTML = discoveredTvs
           .map((tv) => {
             const protos = (tv.protocols || []).join(' · ').toUpperCase() || 'LAN';
+            const dlnaExtBtns = runtimeMode === 'duplicate'
+              ? ''
+              : screens
+                  .map((s) => `<button class="btn sm ghost dlna-cast-btn" data-ip="${escapeHtml(tv.ip)}" data-screen="${escapeHtml(s.id)}">Cast ${escapeHtml(s.id.toUpperCase())}</button>`)
+                  .join('');
             const ctrl = tv.canDlnaCast
-              ? `<div class="btn-row">${screens
-                  .map((s) => `<button class="btn sm ghost dlna-cast-btn" data-ip="${tv.ip}" data-screen="${s.id}">Cast ${s.id.toUpperCase()}</button>`)
-                  .join('')}<button class="btn sm danger-ghost dlna-cast-btn" data-ip="${tv.ip}" data-screen="">หยุด</button></div>`
-              : `<div class="muted">${protos} — เปิด Browser บนทีวีเข้าลิงก์หลักเพื่อควบคุมผ่าน Offline Push-Cast</div>`;
+              ? `<div class="btn-row">
+                  <button class="btn sm primary open-cast-picker-btn" data-kind="dlna" data-ip="${escapeHtml(tv.ip)}" data-label="${escapeHtml(tv.name)} (${escapeHtml(tv.ip)})" data-cur="mirror">เลือกจอ / หน้าต่างที่จะ Cast</button>
+                  <button class="btn sm ghost dlna-cast-btn" data-ip="${escapeHtml(tv.ip)}" data-screen="mirror">Cast Duplicate</button>
+                  ${dlnaExtBtns}
+                  <button class="btn sm danger-ghost dlna-cast-btn" data-ip="${escapeHtml(tv.ip)}" data-screen="">หยุด</button>
+                </div>`
+              : `<div class="muted">${escapeHtml(protos)} — เปิด Browser บนทีวีเข้าลิงก์หลักเพื่อควบคุมผ่าน Offline Push-Cast</div>`;
             return `
             <div class="list-item">
               <div class="list-item-row">
-                <strong>${tv.name}</strong>
-                <span class="mono muted">${tv.ip} · ${tv.model}</span>
+                <strong>${escapeHtml(tv.name)}</strong>
+                <span class="mono muted">${escapeHtml(tv.ip)} · ${escapeHtml(tv.model)}</span>
               </div>
               ${ctrl}
             </div>`;
           })
           .join('');
+
+        lanTvList.querySelectorAll('.open-cast-picker-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            openCastPickerModal({
+              kind: 'dlna',
+              ip: btn.dataset.ip,
+              label: btn.dataset.label,
+              currentScreen: btn.dataset.cur || 'mirror',
+            });
+          });
+        });
 
         lanTvList.querySelectorAll('.dlna-cast-btn').forEach((btn) => {
           btn.addEventListener('click', async () => {
@@ -212,11 +344,586 @@
     }
   }
 
+  const selectedWinByScreen = new Map(); // screenId -> hwnd currently selected/pinned on this card
+  const winToggleOverride = new Map();   // `${screenId}:${hwnd}` -> 'return' | 'send' (optimistic state)
+  let thumbVersion = 1;
+
+  const WIN_ARROW_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>`;
+  const WIN_GRID_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M3 9h18"/><path d="M8 20h8"/></svg>`;
+
+  function getPrimaryDisplayIndex() {
+    const displays = (lastState && lastState.displays) || [];
+    const primaryDisp = displays.find((d) => d.primary) || displays[0];
+    return primaryDisp ? Number(primaryDisp.index) : 0;
+  }
+
+  function resolveSelectedWindowForScreen(screenId, displayIndexOverride = null) {
+    const screenCfg = lastState && (lastState.screens || []).find((x) => x.id === screenId);
+    const targetDispIdx = displayIndexOverride != null
+      ? Number(displayIndexOverride)
+      : (screenCfg ? Number(screenCfg.displayIndex) : 1);
+    const primaryIdx = getPrimaryDisplayIndex();
+
+    const savedHwnd = selectedWinByScreen.get(screenId) || '';
+    if (savedHwnd) {
+      const match = cachedWindows.find((w) => w.hwnd.toUpperCase() === savedHwnd.toUpperCase());
+      if (match) return match;
+    }
+
+    // Auto-detect any open window already residing on this Extend TV's virtual display!
+    if (targetDispIdx !== primaryIdx) {
+      const onThisDisp = cachedWindows.find((w) => !w.minimized && Number(w.displayIndex) === targetDispIdx);
+      if (onThisDisp) {
+        selectedWinByScreen.set(screenId, onThisDisp.hwnd);
+        return onThisDisp;
+      }
+    }
+    return null;
+  }
+
+  function getWindowToggleMode(screenId, win, displayIndexOverride = null) {
+    if (!win) return 'idle';
+    const screenCfg = lastState && (lastState.screens || []).find((x) => x.id === screenId);
+    const targetDispIdx = displayIndexOverride != null
+      ? Number(displayIndexOverride)
+      : (screenCfg ? Number(screenCfg.displayIndex) : 1);
+    const primaryIdx = getPrimaryDisplayIndex();
+    const key = `${screenId}:${win.hwnd.toUpperCase()}`;
+
+    if (targetDispIdx !== primaryIdx) {
+      if (Number(win.displayIndex) === targetDispIdx && !win.minimized) {
+        winToggleOverride.delete(key);
+        return 'return';
+      }
+      if (Number(win.displayIndex) !== targetDispIdx || win.minimized) {
+        winToggleOverride.delete(key);
+        return 'send';
+      }
+    }
+    if (winToggleOverride.has(key)) return winToggleOverride.get(key);
+    return 'send';
+  }
+
+  function syncWinPreviewCard(screenId, displayIndexOverride = null, forceThumbReload = false) {
+    const trigger = document.getElementById(`btn-win-open-${screenId}`);
+    const imgEl = document.getElementById(`win-mini-img-${screenId}`);
+    const emptyEl = document.getElementById(`win-mini-empty-${screenId}`);
+    const titleEl = document.getElementById(`win-mini-title-${screenId}`);
+    const subEl = document.getElementById(`win-mini-sub-${screenId}`);
+    const btn = document.getElementById(`btn-win-toggle-${screenId}`);
+    if (!btn || !trigger) return;
+
+    const win = resolveSelectedWindowForScreen(screenId, displayIndexOverride);
+    const labelEl = btn.querySelector('.tr-label');
+    const screenCfg = lastState && (lastState.screens || []).find((x) => x.id === screenId);
+    const targetDispIdx = displayIndexOverride != null
+      ? Number(displayIndexOverride)
+      : (screenCfg ? Number(screenCfg.displayIndex) : 1);
+
+    if (!win) {
+      trigger.classList.remove('on-screen');
+      if (imgEl) {
+        imgEl.classList.add('hidden');
+        imgEl.removeAttribute('src');
+        imgEl.dataset.key = '';
+      }
+      if (emptyEl) {
+        emptyEl.classList.remove('hidden');
+        emptyEl.innerHTML = `${WIN_GRID_SVG}<span>พรีวิว</span>`;
+      }
+      if (titleEl) titleEl.textContent = 'คลิกดูพรีวิวเพื่อเลือกโปรแกรม';
+      if (subEl) {
+        subEl.textContent = cachedWindows.length > 0
+          ? `พบ ${cachedWindows.length} หน้าต่างที่เปิดอยู่ · คลิกเพื่อเลือก`
+          : 'คลิกเพื่อเปิดหน้าต่างพรีวิวเลือกโปรแกรม';
+      }
+      btn.dataset.action = 'send';
+      btn.classList.remove('is-send', 'is-return');
+      btn.classList.add('is-idle');
+      btn.title = 'คลิกเพื่อเปิดหน้าต่างพรีวิวเลือกโปรแกรม';
+      if (labelEl) labelEl.textContent = 'ส่งฉาย';
+      return;
+    }
+
+    const mode = getWindowToggleMode(screenId, win, targetDispIdx);
+    const isOnThisScreen = mode === 'return';
+    trigger.classList.toggle('on-screen', isOnThisScreen);
+
+    if (titleEl) {
+      const proc = win.processName ? `[${win.processName}] ` : '';
+      titleEl.textContent = `${proc}${win.title}`;
+      titleEl.title = `${proc}${win.title}`;
+    }
+    if (subEl) {
+      if (isOnThisScreen) {
+        const fsNote = win.fullscreen ? ' (เต็มจอ)' : '';
+        subEl.innerHTML = `<i class="win-mini-live-dot"></i><span>กำลังฉายบนจอ ${targetDispIdx}${fsNote} · คลิกเปลี่ยนโปรแกรม</span>`;
+      } else if (win.minimized) {
+        subEl.textContent = `ย่อหน้าต่างอยู่ (จอ ${win.displayIndex}) · กดส่งฉายเพื่อขยายและย้าย`;
+      } else {
+        const fsNote = win.fullscreen ? ' · เต็มจอ' : '';
+        subEl.textContent = `อยู่ที่จอ ${win.displayIndex} (${win.width}×${win.height}${fsNote}) · คลิกเปลี่ยนโปรแกรม`;
+      }
+    }
+
+    if (imgEl && emptyEl) {
+      if (win.minimized) {
+        imgEl.classList.add('hidden');
+        imgEl.dataset.key = '';
+        emptyEl.classList.remove('hidden');
+        emptyEl.innerHTML = `${WIN_GRID_SVG}<span>ย่ออยู่</span>`;
+      } else {
+        const key = `${win.hwnd}@${thumbVersion}`;
+        if (forceThumbReload || imgEl.dataset.key !== key) {
+          imgEl.dataset.key = key;
+          imgEl.onload = () => {
+            if (imgEl.naturalWidth > 0) {
+              imgEl.classList.remove('hidden');
+              emptyEl.classList.add('hidden');
+            }
+          };
+          imgEl.onerror = () => {
+            imgEl.classList.add('hidden');
+            emptyEl.classList.remove('hidden');
+            emptyEl.innerHTML = `${WIN_GRID_SVG}<span>${escapeHtml((win.processName || 'APP').slice(0, 10))}</span>`;
+          };
+          imgEl.src = `/api/windows/thumb?hwnd=${encodeURIComponent(win.hwnd)}&v=${thumbVersion}${forceThumbReload ? '&fresh=1' : ''}`;
+        }
+      }
+    }
+
+    btn.dataset.action = mode;
+    btn.classList.remove('is-idle', 'is-send', 'is-return');
+    btn.classList.add(isOnThisScreen ? 'is-return' : 'is-send');
+    btn.title = isOnThisScreen
+      ? `คลิกเพื่อดึงหน้าต่างนี้กลับจอหลัก`
+      : `คลิกเพื่อส่งหน้าต่างนี้ไปฉายบน ${screenId.toUpperCase()}`;
+    if (labelEl) labelEl.textContent = isOnThisScreen ? 'ดึงกลับ' : 'ส่งฉาย';
+  }
+
+  async function sendWindowToTvScreen(screenId, hwnd) {
+    const found = cachedWindows.find((w) => w.hwnd.toUpperCase() === hwnd.toUpperCase());
+    selectedWinByScreen.set(screenId, hwnd);
+    const res = await apiPost(`/api/screens/${screenId}/send-window`, { hwnd });
+    if (res.ok) {
+      if (Array.isArray(res.windows)) cachedWindows = res.windows;
+      controlTouchAt.set(screenId, Date.now());
+      if (res.screens && res.screens[screenId] && res.screens[screenId].standby === false) {
+        applyLocalControlSnapshot(res.screens);
+      } else {
+        const cfg = getScreenConfigById(screenId);
+        if (cfg && cfg.standby) {
+          cfg.standby = false;
+          syncScreenControlUi(screenId, cfg, true);
+          if (lastState) updateConferenceSummary(lastState);
+        }
+        const stRes = await apiPost(`/api/standby/screen/${screenId}`, { standby: false });
+        if (stRes.ok && stRes.screens) applyLocalControlSnapshot(stRes.screens);
+      }
+      thumbVersion++;
+      winToggleOverride.set(`${screenId}:${hwnd.toUpperCase()}`, 'return');
+      toast(`ส่งฉาย ${found ? (found.processName || found.title) : hwnd} ไปบน ${screenId.toUpperCase()} แล้ว (ปิดพักจอ)`);
+      if (lastState) updateCardsLive(lastState.screens || [], lastState.displays || []);
+    } else {
+      toast(res.error || 'ส่งฉายหน้าต่างไม่สำเร็จ', true);
+    }
+    syncWinPreviewCard(screenId, null, true);
+    if (winModalState.open) renderWinPreviewModalGrid(false);
+    return res;
+  }
+
+  async function returnWindowFromTvScreen(screenId, hwnd) {
+    const found = cachedWindows.find((w) => w.hwnd.toUpperCase() === hwnd.toUpperCase());
+    selectedWinByScreen.set(screenId, hwnd);
+    const res = await apiPost('/api/windows/return-primary', { hwnd, screenId });
+    if (res.ok) {
+      if (Array.isArray(res.windows)) cachedWindows = res.windows;
+      controlTouchAt.set(screenId, Date.now());
+      if (res.screens && res.screens[screenId] && res.screens[screenId].standby === true) {
+        applyLocalControlSnapshot(res.screens);
+      } else {
+        const cfg = getScreenConfigById(screenId);
+        if (cfg && !cfg.standby) {
+          cfg.standby = true;
+          syncScreenControlUi(screenId, cfg, true);
+          if (lastState) updateConferenceSummary(lastState);
+        }
+        const stRes = await apiPost(`/api/standby/screen/${screenId}`, { standby: true });
+        if (stRes.ok && stRes.screens) applyLocalControlSnapshot(stRes.screens);
+      }
+      thumbVersion++;
+      winToggleOverride.set(`${screenId}:${hwnd.toUpperCase()}`, 'send');
+      toast(`ดึง ${found ? (found.processName || found.title) : hwnd} กลับจอหลักแล้ว (เปิดพักจอ)`);
+      if (lastState) updateCardsLive(lastState.screens || [], lastState.displays || []);
+    } else {
+      toast(res.error || 'ดึงหน้าต่างกลับไม่สำเร็จ', true);
+    }
+    syncWinPreviewCard(screenId, null, true);
+    if (winModalState.open) renderWinPreviewModalGrid(false);
+    return res;
+  }
+
+  // ===== Visual Window Preview Gallery Modal =====
+  const winPreviewModal = document.getElementById('win-preview-modal');
+  const winModalTitle = document.getElementById('win-modal-title');
+  const winModalSub = document.getElementById('win-modal-sub');
+  const winModalSearch = document.getElementById('win-modal-search');
+  const winModalCount = document.getElementById('win-modal-count');
+  const winModalGrid = document.getElementById('win-modal-grid');
+  const btnWinModalClose = document.getElementById('btn-win-modal-close');
+  const btnWinModalRefresh = document.getElementById('btn-win-modal-refresh');
+
+  const winModalState = {
+    open: false,
+    screenId: 'tv1',
+  };
+
+  function closeWinPreviewModal() {
+    winModalState.open = false;
+    if (winPreviewModal) winPreviewModal.classList.add('hidden');
+  }
+
+  function renderWinPreviewModalGrid(forceFresh = false) {
+    if (!winModalGrid) return;
+    const screenId = winModalState.screenId;
+    const screenCfg = lastState && (lastState.screens || []).find((x) => x.id === screenId);
+    const targetDispIdx = screenCfg ? Number(screenCfg.displayIndex) : 1;
+    const displays = (lastState && lastState.displays) || [];
+    const targetDisp = displays[targetDispIdx] || displays[0];
+    const primaryIdx = getPrimaryDisplayIndex();
+    const query = (winModalSearch ? winModalSearch.value : '').trim().toLowerCase();
+
+    if (winModalTitle) winModalTitle.textContent = `พรีวิวหน้าต่างโปรแกรมสำหรับ ${screenId.toUpperCase()}`;
+    if (winModalSub) {
+      const dispLabel = targetDisp ? `${targetDisp.index}: ${targetDisp.label}` : `จอ ${targetDispIdx}`;
+      winModalSub.textContent = `ปลายทาง: ${dispLabel} · คลิกที่ภาพพรีวิวเพื่อส่งฉายทันที หรือกดสลับ ส่งฉาย / ดึงกลับ`;
+    }
+
+    const filtered = (cachedWindows || []).filter((w) => {
+      if (!query) return true;
+      return (
+        (w.title || '').toLowerCase().includes(query) ||
+        (w.processName || '').toLowerCase().includes(query)
+      );
+    });
+
+    if (winModalCount) {
+      winModalCount.textContent = `ทั้งหมด ${filtered.length} หน้าต่าง`;
+    }
+
+    if (!filtered.length) {
+      winModalGrid.innerHTML = '<div class="empty-state" style="grid-column:1/-1;">ไม่พบหน้าต่างโปรแกรมที่ตรงกัน — ลองเปิดโปรแกรมที่ต้องการแล้วกด "รีเฟรชพรีวิว"</div>';
+      return;
+    }
+
+    const pinnedHwnd = (selectedWinByScreen.get(screenId) || '').toUpperCase();
+    winModalGrid.innerHTML = filtered
+      .map((w) => {
+        const mode = getWindowToggleMode(screenId, w, targetDispIdx);
+        const onTarget = mode === 'return';
+        const isPinned = pinnedHwnd && pinnedHwnd === w.hwnd.toUpperCase();
+        const badgeTrClass = onTarget ? 'live' : w.minimized ? 'min' : '';
+        const badgeTrText = onTarget
+          ? (w.fullscreen ? `กำลังฉายเต็มจอบน ${screenId.toUpperCase()}` : `กำลังฉายบน ${screenId.toUpperCase()}`)
+          : w.minimized
+          ? 'ย่ออยู่'
+          : (Number(w.displayIndex) === primaryIdx ? 'จอหลัก (0)' : `จอ ${w.displayIndex}`);
+        const thumbUrl = `/api/windows/thumb?hwnd=${encodeURIComponent(w.hwnd)}&v=${thumbVersion}${forceFresh ? '&fresh=1' : ''}`;
+        const thumbBody = w.minimized
+          ? `<div class="win-thumb-fallback">${WIN_GRID_SVG}<span>หน้าต่างถูกย่ออยู่<br>คลิกส่งฉายเพื่อขยายและย้ายทันที</span></div>`
+          : `<img src="${thumbUrl}" alt="${escapeHtml(w.title)}" loading="lazy" onerror="this.classList.add('hidden');this.nextElementSibling.classList.remove('hidden');">
+             <div class="win-thumb-fallback hidden">${WIN_GRID_SVG}<span>${escapeHtml(w.processName || 'Window')}</span></div>`;
+
+        return `
+        <div class="win-gallery-card ${onTarget ? 'on-target' : isPinned ? 'selected-pick' : ''}" data-card-hwnd="${escapeHtml(w.hwnd)}">
+          <button type="button" class="win-gallery-thumb-btn" data-thumb-hwnd="${escapeHtml(w.hwnd)}" title="${onTarget ? 'กำลังฉายบนจอนี้ (คลิกเพื่อดึงกลับ)' : `คลิกเพื่อส่งไปฉายบน ${screenId.toUpperCase()}`}">
+            ${thumbBody}
+            ${w.processName ? `<span class="win-badge-tl">${escapeHtml(w.processName)}</span>` : ''}
+            <span class="win-badge-tr ${badgeTrClass}">${escapeHtml(badgeTrText)}</span>
+          </button>
+          <div class="win-gallery-meta">
+            <div class="win-gallery-title" title="${escapeHtml(w.title)}">${escapeHtml(w.title)}</div>
+            <div class="win-gallery-foot">
+              <span class="win-gallery-dim mono">${w.minimized ? 'Minimized' : w.fullscreen ? `Fullscreen · ${w.width}×${w.height}` : `${w.width}×${w.height}`}</span>
+              <button type="button" class="btn sm btn-win-transition ${onTarget ? 'is-return' : 'is-send'}" data-toggle-hwnd="${escapeHtml(w.hwnd)}" data-action="${mode}">
+                <span class="tr-icon" aria-hidden="true">${WIN_ARROW_SVG}</span>
+                <span class="tr-label">${onTarget ? 'ดึงกลับ' : 'ส่งฉาย'}</span>
+              </button>
+            </div>
+          </div>
+        </div>`;
+      })
+      .join('');
+
+    // Click thumbnail -> send immediately (or return if already on target) and close modal on send
+    winModalGrid.querySelectorAll('[data-thumb-hwnd]').forEach((el) => {
+      el.addEventListener('click', async () => {
+        const hwnd = el.dataset.thumbHwnd;
+        const win = cachedWindows.find((w) => w.hwnd.toUpperCase() === hwnd.toUpperCase());
+        const mode = getWindowToggleMode(screenId, win, targetDispIdx);
+        el.disabled = true;
+        try {
+          if (mode === 'return') {
+            await returnWindowFromTvScreen(screenId, hwnd);
+          } else {
+            const res = await sendWindowToTvScreen(screenId, hwnd);
+            if (res && res.ok) closeWinPreviewModal();
+          }
+        } finally {
+          el.disabled = false;
+        }
+      });
+    });
+
+    // Click per-card transition button -> toggle ส่งฉาย / ดึงกลับ live inside the gallery
+    winModalGrid.querySelectorAll('[data-toggle-hwnd]').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const hwnd = btn.dataset.toggleHwnd;
+        btn.classList.add('is-busy');
+        btn.disabled = true;
+        try {
+          if (btn.dataset.action === 'return') {
+            await returnWindowFromTvScreen(screenId, hwnd);
+          } else {
+            await sendWindowToTvScreen(screenId, hwnd);
+          }
+        } finally {
+          btn.disabled = false;
+          btn.classList.remove('is-busy');
+        }
+      });
+    });
+  }
+
+  async function openWinPreviewModal(screenId) {
+    if (!winPreviewModal) return;
+    winModalState.open = true;
+    winModalState.screenId = screenId;
+    if (winModalSearch) winModalSearch.value = '';
+    winPreviewModal.classList.remove('hidden');
+    if (winModalGrid) {
+      winModalGrid.innerHTML = '<div class="empty-state" style="grid-column:1/-1;">กำลังโหลดภาพพรีวิวหน้าต่างโปรแกรม...</div>';
+    }
+    thumbVersion++;
+    await refreshWindowsList(false);
+    renderWinPreviewModalGrid(true);
+  }
+
+  btnWinModalClose?.addEventListener('click', closeWinPreviewModal);
+  btnWinModalRefresh?.addEventListener('click', async () => {
+    thumbVersion++;
+    await refreshWindowsList(true);
+    renderWinPreviewModalGrid(true);
+  });
+  winModalSearch?.addEventListener('input', () => renderWinPreviewModalGrid(false));
+  winPreviewModal?.addEventListener('click', (e) => {
+    if (e.target === winPreviewModal) closeWinPreviewModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && winModalState.open) closeWinPreviewModal();
+  });
+
+  // ===== Per-Screen Live Audio Mixer & Standby Logo Controls =====
+  const VOL_ON_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
+  const VOL_MUTED_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`;
+  const STANDBY_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 20h8"/><circle cx="12" cy="11" r="2.2"/></svg>`;
+
+  const draggingVolumes = new Set();
+  const mixerDebounceTimers = new Map();
+  const controlTouchAt = new Map();
+
+  function getScreenConfigById(screenId) {
+    if (!lastState) return null;
+    if (screenId === 'mirror') return lastState.duplicate || null;
+    return (lastState.screens || []).find((x) => x.id === screenId) || null;
+  }
+
+  function screenDisplayName(screenId) {
+    return screenId === 'mirror' ? 'DUPLICATE' : screenId.toUpperCase();
+  }
+
+  function syncScreenControlUi(screenId, cfg, force = false) {
+    if (!cfg) return;
+    const muteBtn = document.getElementById(`btn-mute-${screenId}`);
+    const volSlider = document.getElementById(`vol-${screenId}`);
+    const volPct = document.getElementById(`vol-pct-${screenId}`);
+    const standbyChk = document.getElementById(`chk-standby-${screenId}`);
+    const standbyWrap = document.getElementById(`standby-wrap-${screenId}`);
+    const standbyTxt = document.getElementById(`standby-txt-${screenId}`);
+    const cardEl = screenId === 'mirror'
+      ? document.getElementById('dup-card')
+      : document.querySelector(`.screen-card[data-screen="${screenId}"]`);
+
+    const recentlyTouched = !force && (Date.now() - (controlTouchAt.get(screenId) || 0) < 1100);
+    const vol = Number.isFinite(Number(cfg.audioVolume)) ? Math.max(0, Math.min(100, Math.round(Number(cfg.audioVolume)))) : 100;
+    const muted = Boolean(cfg.audioMuted);
+    const standby = Boolean(cfg.standby);
+
+    if (!recentlyTouched && !draggingVolumes.has(screenId)) {
+      if (volSlider && document.activeElement !== volSlider) {
+        volSlider.value = String(vol);
+      }
+      if (volSlider) volSlider.classList.toggle('is-muted', muted || vol === 0);
+      if (volPct) {
+        volPct.textContent = muted ? 'ปิดเสียง' : `${vol}%`;
+        volPct.classList.toggle('is-muted', muted || vol === 0);
+      }
+      if (muteBtn) {
+        muteBtn.innerHTML = (muted || vol === 0) ? VOL_MUTED_SVG : VOL_ON_SVG;
+        muteBtn.classList.toggle('is-muted', muted || vol === 0);
+        muteBtn.title = muted
+          ? `คลิกเพื่อเปิดเสียง ${screenDisplayName(screenId)}`
+          : `คลิกเพื่อปิดเสียง ${screenDisplayName(screenId)}`;
+      }
+    }
+
+    if (!recentlyTouched) {
+      if (standbyChk && standbyChk.checked !== standby) {
+        standbyChk.checked = standby;
+      }
+      if (standbyWrap) {
+        standbyWrap.classList.toggle('is-standby', standby);
+        standbyWrap.title = standby
+          ? `กำลังพักจอ Logo บน ${screenDisplayName(screenId)} — กดสลับเพื่อกลับไปฉายภาพจริง`
+          : `กดสลับเพื่อพักจอ ${screenDisplayName(screenId)} เป็นหน้าจอโลโก้`;
+      }
+      if (standbyTxt) {
+        standbyTxt.textContent = standby ? 'พักจออยู่' : 'พักจอ';
+      }
+      if (cardEl) {
+        cardEl.classList.toggle('is-standby-holding', standby);
+      }
+    }
+  }
+
+  function applyLocalControlSnapshot(controlMap) {
+    if (!controlMap || !lastState) return;
+    if (controlMap.mirror && lastState.duplicate) {
+      Object.assign(lastState.duplicate, controlMap.mirror);
+      syncScreenControlUi('mirror', lastState.duplicate, true);
+    }
+    (lastState.screens || []).forEach((s) => {
+      if (controlMap[s.id]) {
+        Object.assign(s, controlMap[s.id]);
+        syncScreenControlUi(s.id, s, true);
+      }
+    });
+    updateConferenceSummary(lastState);
+  }
+
+  function bindScreenControlHandlers(screenId) {
+    const muteBtn = document.getElementById(`btn-mute-${screenId}`);
+    const volSlider = document.getElementById(`vol-${screenId}`);
+    const volPct = document.getElementById(`vol-pct-${screenId}`);
+    const standbyChk = document.getElementById(`chk-standby-${screenId}`);
+
+    if (volSlider && !volSlider.dataset.mixerBound) {
+      volSlider.dataset.mixerBound = '1';
+
+      const pushVolume = async (v) => {
+        const res = await apiPost(`/api/mixer/${screenId}`, { volume: v });
+        if (res.ok && res.screens) {
+          applyLocalControlSnapshot(res.screens);
+        }
+      };
+
+      volSlider.addEventListener('pointerdown', () => draggingVolumes.add(screenId));
+      const endDrag = () => draggingVolumes.delete(screenId);
+      volSlider.addEventListener('pointerup', endDrag);
+      volSlider.addEventListener('pointercancel', endDrag);
+      volSlider.addEventListener('blur', endDrag);
+
+      volSlider.addEventListener('input', () => {
+        const v = Math.max(0, Math.min(100, Math.round(Number(volSlider.value) || 0)));
+        controlTouchAt.set(screenId, Date.now());
+        const cfg = getScreenConfigById(screenId);
+        if (cfg) {
+          cfg.audioVolume = v;
+          if (v > 0) cfg.audioMuted = false;
+        }
+        if (volPct) {
+          volPct.textContent = v === 0 ? '0%' : `${v}%`;
+          volPct.classList.toggle('is-muted', v === 0);
+        }
+        volSlider.classList.toggle('is-muted', v === 0);
+        if (muteBtn) {
+          muteBtn.innerHTML = v === 0 ? VOL_MUTED_SVG : VOL_ON_SVG;
+          muteBtn.classList.toggle('is-muted', v === 0);
+        }
+        clearTimeout(mixerDebounceTimers.get(screenId));
+        mixerDebounceTimers.set(screenId, setTimeout(() => pushVolume(v), 75));
+      });
+
+      volSlider.addEventListener('change', () => {
+        draggingVolumes.delete(screenId);
+        const v = Math.max(0, Math.min(100, Math.round(Number(volSlider.value) || 0)));
+        controlTouchAt.set(screenId, Date.now());
+        clearTimeout(mixerDebounceTimers.get(screenId));
+        pushVolume(v);
+      });
+    }
+
+    if (muteBtn && !muteBtn.dataset.mixerBound) {
+      muteBtn.dataset.mixerBound = '1';
+      muteBtn.addEventListener('click', async () => {
+        const cfg = getScreenConfigById(screenId);
+        const nextMuted = !(cfg && cfg.audioMuted);
+        controlTouchAt.set(screenId, Date.now());
+        if (cfg) {
+          cfg.audioMuted = nextMuted;
+          syncScreenControlUi(screenId, cfg, true);
+        }
+        const res = await apiPost(`/api/mixer/${screenId}`, { muted: nextMuted });
+        if (res.ok && res.screens) {
+          applyLocalControlSnapshot(res.screens);
+          toast(nextMuted ? `ปิดเสียง ${screenDisplayName(screenId)} แล้ว` : `เปิดเสียง ${screenDisplayName(screenId)} แล้ว`);
+        } else {
+          toast(res.error || 'ปรับเสียงไม่สำเร็จ', true);
+        }
+      });
+    }
+
+    if (standbyChk && !standbyChk.dataset.standbyBound) {
+      standbyChk.dataset.standbyBound = '1';
+      standbyChk.addEventListener('change', async () => {
+        const cfg = getScreenConfigById(screenId);
+        const prevStandby = Boolean(cfg && cfg.standby);
+        const nextStandby = Boolean(standbyChk.checked);
+        controlTouchAt.set(screenId, Date.now());
+        if (cfg) {
+          cfg.standby = nextStandby;
+          syncScreenControlUi(screenId, cfg, true);
+          if (lastState) updateConferenceSummary(lastState);
+        }
+        const res = await apiPost(`/api/standby/screen/${screenId}`, { standby: nextStandby });
+        if (res.ok && res.screens) {
+          applyLocalControlSnapshot(res.screens);
+          toast(
+            nextStandby
+              ? `เปิดพักจอ ${screenDisplayName(screenId)} (Logo) แล้ว`
+              : `ปิดพักจอ ${screenDisplayName(screenId)} · กลับมาฉายภาพแล้ว`
+          );
+        } else {
+          if (cfg) {
+            cfg.standby = prevStandby;
+            syncScreenControlUi(screenId, cfg, true);
+            if (lastState) updateConferenceSummary(lastState);
+          } else {
+            standbyChk.checked = prevStandby;
+          }
+          toast(res.error || 'สลับหน้าจอพักไม่สำเร็จ', true);
+        }
+      });
+    }
+  }
+
   // ===== TV Screen Cards (Minimal Progressive Disclosure) =====
   function readCardConfig(screenId, enabled, forceManual = false) {
     const [w, h] = document.getElementById(`res-${screenId}`).value.split('x').map(Number);
     const body = {
       name: document.getElementById(`name-${screenId}`).value,
+      sourceType: 'display',
       displayIndex: Number(document.getElementById(`disp-${screenId}`).value),
       captureMode: document.getElementById(`cap-${screenId}`).value,
       enabled,
@@ -233,7 +940,7 @@
 
   function buildScreenCards(screens, displays) {
     tabScreenCount.textContent = String(screens.length);
-    const displayOpts = displays.map((d) => `<option value="${d.index}">${d.index}: ${d.label}</option>`).join('');
+    const displayOpts = displays.map((d) => `<option value="${d.index}">${d.index}: ${escapeHtml(d.label)}</option>`).join('');
 
     screensGrid.innerHTML = screens
       .map((s) => {
@@ -243,7 +950,7 @@
           <div class="screen-head">
             <div class="screen-id-group">
               <span class="screen-title">${s.id.toUpperCase()}</span>
-              <span class="muted" id="subtitle-${s.id}">${s.name !== s.id.toUpperCase() ? s.name : ''}</span>
+              <span class="muted" id="subtitle-${s.id}">${s.name !== s.id.toUpperCase() ? escapeHtml(s.name) : ''}</span>
             </div>
             <span class="state-pill" id="status-${s.id}"><i class="dot"></i><span>...</span></span>
           </div>
@@ -256,6 +963,30 @@
             <select class="input" id="disp-${s.id}">${displayOpts}</select>
           </div>
 
+          <div class="field-row">
+            <span class="field-label">หน้าต่างโปรแกรมสำหรับจอนี้ (พรีวิว · สลับ ส่งฉาย / ดึงกลับ)</span>
+            <div class="win-preview-picker">
+              <button type="button" class="win-preview-trigger" id="btn-win-open-${s.id}" title="คลิกเพื่อเปิดหน้าต่างพรีวิวเลือกโปรแกรม">
+                <div class="win-mini-thumb">
+                  <img class="hidden" id="win-mini-img-${s.id}" alt="">
+                  <div class="win-mini-empty" id="win-mini-empty-${s.id}">${WIN_GRID_SVG}<span>พรีวิว</span></div>
+                </div>
+                <div class="win-mini-info">
+                  <div class="win-mini-title" id="win-mini-title-${s.id}">คลิกดูพรีวิวเพื่อเลือกโปรแกรม</div>
+                  <div class="win-mini-sub" id="win-mini-sub-${s.id}">คลิกดูภาพพรีวิวหน้าต่างที่เปิดอยู่</div>
+                </div>
+              </button>
+              <div class="win-preview-actions">
+                <button type="button" class="btn sm ghost btn-open-gallery" id="btn-win-gallery-${s.id}">เลือกหน้าต่าง (พรีวิว)</button>
+                <button type="button" class="btn sm ghost" id="btn-win-refresh-${s.id}" title="รีเฟรชรายการและภาพพรีวิว">รีเฟรช</button>
+                <button type="button" class="btn sm btn-win-transition is-idle" id="btn-win-toggle-${s.id}" data-action="send" title="สลับส่งหน้าต่างไปฉายบนจอนี้ หรือดึงกลับจอหลัก">
+                  <span class="tr-icon" aria-hidden="true">${WIN_ARROW_SVG}</span>
+                  <span class="tr-label">ส่งฉาย</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
           <div class="viewer-row">
             <span id="lock-info-${s.id}">ว่าง</span>
             <button class="btn sm ghost hidden" id="btn-unlock-${s.id}">ปลดล็อก</button>
@@ -263,6 +994,24 @@
 
           <div class="viewer-row" id="audio-row-${s.id}" style="font-size:12px;">
             <span class="muted" id="audio-info-${s.id}">เสียงจอนี้: รอสตรีม</span>
+          </div>
+
+          <div class="screen-ctrl-strip">
+            <div class="mixer-group" title="ปรับระดับเสียงปลายทางของ ${s.id.toUpperCase()} แบบเรียลไทม์">
+              <button type="button" class="btn sm btn-mute-toggle" id="btn-mute-${s.id}" aria-label="เปิด/ปิดเสียง ${s.id.toUpperCase()}">${VOL_ON_SVG}</button>
+              <input type="range" class="mixer-slider" id="vol-${s.id}" min="0" max="100" step="1" value="${Number.isFinite(Number(s.audioVolume)) ? Number(s.audioVolume) : 100}" aria-label="ระดับเสียง ${s.id.toUpperCase()}">
+              <span class="mixer-pct mono" id="vol-pct-${s.id}">${Number.isFinite(Number(s.audioVolume)) ? Number(s.audioVolume) : 100}%</span>
+            </div>
+            <label class="standby-toggle-pill ${s.standby ? 'is-standby' : ''}" id="standby-wrap-${s.id}" title="สลับเปิด/ปิดหน้าจอพักโลโก้สำหรับ ${s.id.toUpperCase()}">
+              <span class="standby-toggle-label">
+                ${STANDBY_ICON_SVG}
+                <span id="standby-txt-${s.id}">${s.standby ? 'พักจออยู่' : 'พักจอ'}</span>
+              </span>
+              <span class="switch switch-standby">
+                <input type="checkbox" id="chk-standby-${s.id}" aria-label="สลับพักจอ ${s.id.toUpperCase()}" ${s.standby ? 'checked' : ''}>
+                <span></span>
+              </span>
+            </label>
           </div>
 
           <div class="card-actions">
@@ -278,7 +1027,7 @@
             <div class="form-grid-2">
               <div class="field-row">
                 <span class="field-label">ชื่อจอ</span>
-                <input class="input" type="text" id="name-${s.id}" value="${s.name}">
+                <input class="input" type="text" id="name-${s.id}" value="${escapeHtml(s.name)}">
               </div>
               <div class="field-row">
                 <span class="field-label">โหมดจับภาพ</span>
@@ -324,14 +1073,58 @@
 
     screens.forEach((s) => {
       const dispEl = document.getElementById(`disp-${s.id}`);
+      const btnWinOpen = document.getElementById(`btn-win-open-${s.id}`);
+      const btnWinGallery = document.getElementById(`btn-win-gallery-${s.id}`);
+      const btnWinRefresh = document.getElementById(`btn-win-refresh-${s.id}`);
+      const btnWinToggle = document.getElementById(`btn-win-toggle-${s.id}`);
+
       dispEl.value = String(s.displayIndex);
       document.getElementById(`cap-${s.id}`).value = s.captureMode || 'auto';
       document.getElementById(`res-${s.id}`).value = `${s.width}x${s.height}`;
       document.getElementById(`fps-${s.id}`).value = String(s.fps);
+      syncWinPreviewCard(s.id, s.displayIndex, false);
+      bindScreenControlHandlers(s.id);
+      syncScreenControlUi(s.id, s, true);
+
+      btnWinOpen?.addEventListener('click', () => openWinPreviewModal(s.id));
+      btnWinGallery?.addEventListener('click', () => openWinPreviewModal(s.id));
+
+      btnWinRefresh?.addEventListener('click', async () => {
+        thumbVersion++;
+        await refreshWindowsList(true);
+        syncWinPreviewCard(s.id, null, true);
+      });
+
+      if (btnWinToggle) {
+        btnWinToggle.addEventListener('click', async () => {
+          const win = resolveSelectedWindowForScreen(s.id);
+          if (!win) {
+            openWinPreviewModal(s.id);
+            return;
+          }
+          btnWinToggle.classList.add('is-busy');
+          btnWinToggle.disabled = true;
+          try {
+            if (btnWinToggle.dataset.action === 'return') {
+              await returnWindowFromTvScreen(s.id, win.hwnd);
+            } else {
+              await sendWindowToTvScreen(s.id, win.hwnd);
+            }
+          } finally {
+            btnWinToggle.disabled = false;
+            btnWinToggle.classList.remove('is-busy');
+            syncWinPreviewCard(s.id, null, false);
+          }
+        });
+      }
 
       dispEl.addEventListener('change', async () => {
         const cur = lastState && lastState.screens.find((x) => x.id === s.id);
-        await apiPost(`/api/screens/${s.id}`, readCardConfig(s.id, cur ? cur.enabled : true, false));
+        await apiPost(`/api/screens/${s.id}`, {
+          sourceType: 'display',
+          displayIndex: Number(dispEl.value),
+          enabled: cur ? cur.enabled : true,
+        });
         toast(`เปลี่ยนจอต้นทางของ ${s.id.toUpperCase()} แล้ว`);
         refreshStatus();
       });
@@ -401,13 +1194,18 @@
     screens.forEach((s) => {
       const dispSel = document.getElementById(`disp-${s.id}`);
       if (dispSel) {
-        if (dispSel.options.length !== displays.length) {
-          dispSel.innerHTML = displays.map((d) => `<option value="${d.index}">${d.index}: ${d.label}</option>`).join('');
+        const optsHtml = displays.map((d) => `<option value="${d.index}">${d.index}: ${escapeHtml(d.label)}</option>`).join('');
+        if (dispSel.dataset.sig !== optsHtml) {
+          dispSel.innerHTML = optsHtml;
+          dispSel.dataset.sig = optsHtml;
         }
         if (document.activeElement !== dispSel) {
           dispSel.value = String(s.displayIndex);
         }
       }
+
+      syncWinPreviewCard(s.id, s.displayIndex, false);
+      syncScreenControlUi(s.id, s, false);
 
       const stEl = document.getElementById(`status-${s.id}`);
       if (stEl) {
@@ -433,7 +1231,7 @@
         const h = s.effectiveHeight || s.height;
         const f = s.effectiveFps || s.fps;
         const br = ((s.effectiveBitrateKbps || s.bitrateKbps) / 1000).toFixed(1);
-        mEl.innerHTML = `<span>${modeTag} · ${w}×${h}@${f} · ${br}M</span><span>${s.captureBackend || s.encoder || '-'}</span>`;
+        mEl.innerHTML = `<span>${modeTag} · ${w}×${h}@${f} · ${br}M</span><span>${escapeHtml(s.captureBackend || s.encoder || '-')}</span>`;
       }
 
       const errEl = document.getElementById(`err-${s.id}`);
@@ -487,6 +1285,11 @@
       const res = await fetch('/api/status', { cache: 'no-store' });
       const data = await res.json();
       lastState = data;
+      if (Array.isArray(data.windows) && data.windows.length > 0) {
+        cachedWindows = data.windows;
+      } else if (Array.isArray(data.windows) && cachedWindows.length === 0) {
+        cachedWindows = data.windows;
+      }
 
       stEngine.className = `status-item ${data.mediamtx.status === 'running' ? 'ok' : 'err'}`;
       if (data.vdd) {
@@ -549,6 +1352,8 @@
       renderDisplays(data.displays);
       renderCastLists(data.browserTvs, data.discoveredTvs, data.screens, data.runtimeMode);
       updateDuplicateCard(data);
+      updateConferenceSummary(data);
+      updateStandbyConfigUi(data.standby);
       updateTunnelUi(data.tunnel);
       updateHotspotUi(data.hotspot);
 
@@ -570,6 +1375,14 @@
   const dupMetrics = document.getElementById('dup-metrics');
   const dupErr = document.getElementById('dup-err');
   const dupDisp = document.getElementById('dup-disp');
+  const dupDispWrap = document.getElementById('dup-disp-wrap');
+  const dupWin = document.getElementById('dup-win');
+  const dupWinWrap = document.getElementById('dup-win-wrap');
+  const btnDupSrcDisplay = document.getElementById('btn-dup-src-display');
+  const btnDupSrcWindow = document.getElementById('btn-dup-src-window');
+  const btnDupWinRefresh = document.getElementById('btn-dup-win-refresh');
+  const btnDupWinReturn = document.getElementById('btn-dup-win-return');
+  const dupCap = document.getElementById('dup-cap');
   const dupAudio = document.getElementById('dup-audio');
   const dupViewers = document.getElementById('dup-viewers');
   const dupAllowCtrl = document.getElementById('dup-allow-ctrl');
@@ -592,14 +1405,29 @@
     const displays = data.displays || [];
     if (!dup) return;
 
+    const isWin = dup.sourceType === 'window' || draftWindowPicker.has('mirror');
+    if (btnDupSrcDisplay) btnDupSrcDisplay.classList.toggle('active', !isWin);
+    if (btnDupSrcWindow) btnDupSrcWindow.classList.toggle('active', isWin);
+    if (dupDispWrap) dupDispWrap.classList.toggle('hidden', isWin);
+    if (dupWinWrap) dupWinWrap.classList.toggle('hidden', !isWin);
+
     if (dupDisp) {
-      const optsHtml = displays.map((d) => `<option value="${d.index}">${d.index}: ${d.label}</option>`).join('');
+      const optsHtml = displays.map((d) => `<option value="${d.index}">${d.index}: ${escapeHtml(d.label)}</option>`).join('');
       if (dupDisp.dataset.sig !== optsHtml) {
         dupDisp.innerHTML = optsHtml;
         dupDisp.dataset.sig = optsHtml;
       }
       if (document.activeElement !== dupDisp) dupDisp.value = String(dup.displayIndex || 0);
     }
+    if (dupWin) {
+      const wHtml = buildWindowOptionsHtml(cachedWindows, dup.windowHwnd, dup.windowTitle, dup.windowProcess);
+      if (dupWin.dataset.sig !== wHtml && document.activeElement !== dupWin) {
+        dupWin.innerHTML = wHtml;
+        dupWin.dataset.sig = wHtml;
+      }
+      if (document.activeElement !== dupWin) dupWin.value = dup.windowHwnd || '';
+    }
+    if (dupCap && document.activeElement !== dupCap) dupCap.value = dup.captureMode || 'auto';
     if (dupAudio && document.activeElement !== dupAudio) dupAudio.value = dup.audioMode || 'system';
     if (dupAllowCtrl && document.activeElement !== dupAllowCtrl) dupAllowCtrl.checked = Boolean(dup.allowControl);
     if (dupRes && document.activeElement !== dupRes) dupRes.value = `${dup.width || 1920}x${dup.height || 1080}`;
@@ -628,7 +1456,10 @@
       const h = dup.effectiveHeight || dup.height;
       const f = dup.effectiveFps || dup.fps;
       const br = ((dup.effectiveBitrateKbps || dup.bitrateKbps) / 1000).toFixed(1);
-      dupMetrics.innerHTML = `<span>${modeTag} · ${w}×${h}@${f} · ${br}M · 1-to-Many Broadcast</span><span>${dup.captureBackend || dup.encoder || '-'}</span>`;
+      const srcTag = dup.sourceType === 'window'
+        ? `หน้าต่าง: ${dup.windowProcess ? `[${dup.windowProcess}] ` : ''}${dup.windowTitle || 'ยังไม่เลือก'}`
+        : 'แชร์จอทั้งหมด';
+      dupMetrics.innerHTML = `<span>${escapeHtml(srcTag)} · ${modeTag} · ${w}×${h}@${f} · ${br}M</span><span>${escapeHtml(dup.captureBackend || dup.encoder || '-')}</span>`;
     }
 
     if (dupErr) {
@@ -647,7 +1478,274 @@
         ? `<span class="viewer-locked">กำลังแชร์ให้ ${cnt} เครื่องพร้อมกัน</span> · <span class="mono">${mirrorUrl}</span>`
         : `พร้อมแชร์ไม่จำกัดเครื่อง · <span class="mono">${mirrorUrl}</span>`;
     }
+
+    syncScreenControlUi('mirror', dup, false);
   }
+
+  // Bind DUPLICATE live audio mixer & standby logo button
+  bindScreenControlHandlers('mirror');
+  syncScreenControlUi('mirror', { audioVolume: 100, audioMuted: false, standby: false }, true);
+
+  // ===== Presentation Quick Bar & Standby Logo Config Drawer =====
+  const confSummary = document.getElementById('conf-summary');
+  const standbyAllWrap = document.getElementById('standby-all-wrap');
+  const standbyAllTxt = document.getElementById('standby-all-txt');
+  const chkStandbyAll = document.getElementById('chk-standby-all');
+  const btnStandbyAllOff = document.getElementById('btn-standby-all-off');
+  const btnMixerMuteAll = document.getElementById('btn-mixer-mute-all');
+  const btnMixerUnmuteAll = document.getElementById('btn-mixer-unmute-all');
+  const btnStandbyConfigToggle = document.getElementById('btn-standby-config-toggle');
+  const btnStandbyConfigClose = document.getElementById('btn-standby-config-close');
+  const standbyConfigCard = document.getElementById('standby-config-card');
+  const standbyPreviewStage = document.getElementById('standby-preview-stage');
+  const standbyPreviewLogo = document.getElementById('standby-preview-logo');
+  const standbyPreviewTitle = document.getElementById('standby-preview-title');
+  const standbyPreviewSubtitle = document.getElementById('standby-preview-subtitle');
+  const standbyPreviewClock = document.getElementById('standby-preview-clock');
+  const inpStandbyTitle = document.getElementById('inp-standby-title');
+  const inpStandbySubtitle = document.getElementById('inp-standby-subtitle');
+  const selStandbyTheme = document.getElementById('sel-standby-theme');
+  const chkStandbyClock = document.getElementById('chk-standby-clock');
+  const inpStandbyLogoFile = document.getElementById('inp-standby-logo-file');
+  const btnStandbyUploadLogo = document.getElementById('btn-standby-upload-logo');
+  const btnStandbyResetLogo = document.getElementById('btn-standby-reset-logo');
+  const btnStandbySave = document.getElementById('btn-standby-save');
+
+  let standbyFormDirty = false;
+  let lastStandbyLogoKey = '';
+  let standbyAllTouchAt = 0;
+
+  function updateConferenceSummary(data) {
+    if (!confSummary || !data) return;
+    const mode = data.runtimeMode || 'extend';
+    const items = [];
+    if (data.duplicate) items.push(data.duplicate);
+    if (mode !== 'duplicate' && Array.isArray(data.screens)) {
+      items.push(...data.screens);
+    }
+    const standbyCount = items.filter((x) => Boolean(x.standby)).length;
+    const mutedCount = items.filter((x) => Boolean(x.audioMuted) || Number(x.audioVolume) === 0).length;
+    const parts = [];
+    if (standbyCount > 0) parts.push(`กำลังพักจอ Logo ${standbyCount}/${items.length} จอ`);
+    else parts.push('ทุกจอกำลังฉายปกติ');
+    if (mutedCount > 0) parts.push(`ปิดเสียง ${mutedCount} จอ`);
+    confSummary.textContent = parts.join(' · ');
+
+    const allStandby = items.length > 0 && standbyCount === items.length;
+    const partialStandby = standbyCount > 0 && standbyCount < items.length;
+    if (Date.now() - standbyAllTouchAt >= 1100) {
+      if (chkStandbyAll) {
+        chkStandbyAll.checked = allStandby;
+        chkStandbyAll.indeterminate = partialStandby;
+      }
+      if (standbyAllWrap) {
+        standbyAllWrap.classList.toggle('is-standby', allStandby);
+        standbyAllWrap.classList.toggle('is-partial', partialStandby);
+      }
+      if (standbyAllTxt) {
+        standbyAllTxt.textContent = partialStandby
+          ? `พักจอ (${standbyCount}/${items.length})`
+          : allStandby
+          ? 'พักจอทุกจออยู่'
+          : 'พักจอทุกจอ';
+      }
+    }
+    if (btnStandbyAllOff) {
+      btnStandbyAllOff.classList.toggle('hidden', !partialStandby);
+    }
+  }
+
+  function updateStandbyPreviewClock() {
+    if (!standbyPreviewClock) return;
+    try {
+      const now = new Date();
+      const timeStr = now.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', hour12: false });
+      const dateStr = now.toLocaleDateString('th-TH', { weekday: 'short', day: 'numeric', month: 'short' });
+      standbyPreviewClock.textContent = `${timeStr} · ${dateStr}`;
+    } catch {
+      standbyPreviewClock.textContent = 'LIVE CLOCK';
+    }
+  }
+  updateStandbyPreviewClock();
+  setInterval(updateStandbyPreviewClock, 15000);
+
+  function renderStandbyPreview() {
+    if (!standbyPreviewStage) return;
+    const title = inpStandbyTitle ? inpStandbyTitle.value.trim() : '';
+    const sub = inpStandbySubtitle ? inpStandbySubtitle.value.trim() : '';
+    const theme = (selStandbyTheme && selStandbyTheme.value) || 'executive';
+    const showClock = chkStandbyClock ? chkStandbyClock.checked : true;
+
+    standbyPreviewStage.classList.remove('theme-executive', 'theme-clean', 'theme-dark');
+    standbyPreviewStage.classList.add(`theme-${theme}`);
+
+    if (standbyPreviewTitle) {
+      standbyPreviewTitle.textContent = title;
+      standbyPreviewTitle.classList.toggle('hidden', !title);
+    }
+    if (standbyPreviewSubtitle) {
+      standbyPreviewSubtitle.textContent = sub;
+      standbyPreviewSubtitle.classList.toggle('hidden', !sub);
+    }
+    if (standbyPreviewClock) {
+      standbyPreviewClock.classList.toggle('hidden', !showClock);
+    }
+  }
+
+  function updateStandbyConfigUi(st) {
+    if (!st) return;
+    const logoKey = `${st.logoUrl || '/standby-logo.png'}?t=${st.logoUpdatedAt || 0}`;
+    if (standbyPreviewLogo && logoKey !== lastStandbyLogoKey) {
+      lastStandbyLogoKey = logoKey;
+      standbyPreviewLogo.src = logoKey;
+    }
+    if (!standbyFormDirty) {
+      if (inpStandbyTitle && document.activeElement !== inpStandbyTitle) inpStandbyTitle.value = st.title || '';
+      if (inpStandbySubtitle && document.activeElement !== inpStandbySubtitle) inpStandbySubtitle.value = st.subtitle || '';
+      if (selStandbyTheme && document.activeElement !== selStandbyTheme) selStandbyTheme.value = st.theme || 'executive';
+      if (chkStandbyClock && document.activeElement !== chkStandbyClock) chkStandbyClock.checked = st.showClock !== false;
+      renderStandbyPreview();
+    }
+  }
+
+  chkStandbyAll?.addEventListener('change', async () => {
+    const nextStandby = Boolean(chkStandbyAll.checked);
+    standbyAllTouchAt = Date.now();
+    if (standbyAllWrap) {
+      standbyAllWrap.classList.toggle('is-standby', nextStandby);
+      standbyAllWrap.classList.remove('is-partial');
+    }
+    if (standbyAllTxt) {
+      standbyAllTxt.textContent = nextStandby ? 'พักจอทุกจออยู่' : 'พักจอทุกจอ';
+    }
+    if (btnStandbyAllOff) btnStandbyAllOff.classList.add('hidden');
+    const res = await apiPost('/api/standby/screen/all', { standby: nextStandby });
+    standbyAllTouchAt = 0;
+    if (res.ok && res.screens) {
+      applyLocalControlSnapshot(res.screens);
+      toast(nextStandby ? 'เปิดพักหน้าจอทุกจอ (Logo) แล้ว' : 'ปิดพักหน้าจอทุกจอ · ฉายต่อทุกจอแล้ว');
+    } else {
+      if (lastState) updateConferenceSummary(lastState);
+      toast(res.error || 'สลับพักหน้าจอทุกจอไม่สำเร็จ', true);
+    }
+  });
+
+  btnStandbyAllOff?.addEventListener('click', async () => {
+    standbyAllTouchAt = 0;
+    const res = await apiPost('/api/standby/screen/all', { standby: false });
+    if (res.ok && res.screens) {
+      applyLocalControlSnapshot(res.screens);
+      toast('ฉายต่อภาพจริงทุกจอแล้ว');
+    } else {
+      toast(res.error || 'สั่งฉายต่อไม่สำเร็จ', true);
+    }
+  });
+
+  btnMixerMuteAll?.addEventListener('click', async () => {
+    const res = await apiPost('/api/mixer/all', { muted: true });
+    if (res.ok && res.screens) {
+      applyLocalControlSnapshot(res.screens);
+      toast('ปิดเสียงปลายทางทุกจอแล้ว');
+    } else {
+      toast(res.error || 'ปิดเสียงทุกจอไม่สำเร็จ', true);
+    }
+  });
+
+  btnMixerUnmuteAll?.addEventListener('click', async () => {
+    const res = await apiPost('/api/mixer/all', { muted: false });
+    if (res.ok && res.screens) {
+      applyLocalControlSnapshot(res.screens);
+      toast('เปิดเสียงปลายทางทุกจอแล้ว');
+    } else {
+      toast(res.error || 'เปิดเสียงทุกจอไม่สำเร็จ', true);
+    }
+  });
+
+  btnStandbyConfigToggle?.addEventListener('click', () => {
+    if (!standbyConfigCard) return;
+    const opening = standbyConfigCard.classList.contains('hidden');
+    standbyConfigCard.classList.toggle('hidden', !opening);
+    if (opening && lastState && lastState.standby) {
+      standbyFormDirty = false;
+      updateStandbyConfigUi(lastState.standby);
+    }
+  });
+
+  btnStandbyConfigClose?.addEventListener('click', () => {
+    if (standbyConfigCard) standbyConfigCard.classList.add('hidden');
+  });
+
+  [inpStandbyTitle, inpStandbySubtitle].forEach((el) => {
+    el?.addEventListener('input', () => {
+      standbyFormDirty = true;
+      renderStandbyPreview();
+    });
+  });
+
+  [selStandbyTheme, chkStandbyClock].forEach((el) => {
+    el?.addEventListener('change', () => {
+      standbyFormDirty = true;
+      renderStandbyPreview();
+    });
+  });
+
+  btnStandbySave?.addEventListener('click', async () => {
+    const res = await apiPost('/api/standby/config', {
+      title: inpStandbyTitle ? inpStandbyTitle.value : '',
+      subtitle: inpStandbySubtitle ? inpStandbySubtitle.value : '',
+      theme: selStandbyTheme ? selStandbyTheme.value : 'executive',
+      showClock: chkStandbyClock ? chkStandbyClock.checked : true,
+    });
+    if (res.ok) {
+      standbyFormDirty = false;
+      if (res.standby) updateStandbyConfigUi(res.standby);
+      toast('บันทึกและอัปเดตหน้าจอพัก Logo ให้ทุกจอแล้ว');
+      refreshStatus();
+    } else {
+      toast(res.error || 'บันทึกหน้าจอพักไม่สำเร็จ', true);
+    }
+  });
+
+  btnStandbyUploadLogo?.addEventListener('click', () => {
+    if (inpStandbyLogoFile) {
+      inpStandbyLogoFile.value = '';
+      inpStandbyLogoFile.click();
+    }
+  });
+
+  inpStandbyLogoFile?.addEventListener('change', () => {
+    const file = inpStandbyLogoFile.files && inpStandbyLogoFile.files[0];
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      toast('ไฟล์โลโก้ต้องมีขนาดไม่เกิน 5 MB', true);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const dataUrl = String(reader.result || '');
+      if (standbyPreviewLogo) standbyPreviewLogo.src = dataUrl;
+      const res = await apiPost('/api/standby/config', { logoDataUrl: dataUrl });
+      if (res.ok && res.standby) {
+        updateStandbyConfigUi(res.standby);
+        toast('อัปโหลดและเปลี่ยนโลโก้หน้าจอพักเรียบร้อยแล้ว');
+        refreshStatus();
+      } else {
+        toast(res.error || 'อัปโหลดโลโก้ไม่สำเร็จ', true);
+      }
+    };
+    reader.readAsDataURL(file);
+  });
+
+  btnStandbyResetLogo?.addEventListener('click', async () => {
+    const res = await apiPost('/api/standby/config', { resetLogo: true });
+    if (res.ok && res.standby) {
+      updateStandbyConfigUi(res.standby);
+      toast('คืนค่าโลโก้ RTCAS เดิมเรียบร้อยแล้ว');
+      refreshStatus();
+    } else {
+      toast(res.error || 'คืนค่าโลโก้ไม่สำเร็จ', true);
+    }
+  });
 
   if (btnModeExtend) {
     btnModeExtend.addEventListener('click', async () => {
@@ -671,9 +1769,91 @@
     });
   }
 
+  if (btnDupSrcDisplay) {
+    btnDupSrcDisplay.addEventListener('click', async () => {
+      draftWindowPicker.delete('mirror');
+      btnDupSrcDisplay.classList.add('active');
+      if (btnDupSrcWindow) btnDupSrcWindow.classList.remove('active');
+      if (dupDispWrap) dupDispWrap.classList.remove('hidden');
+      if (dupWinWrap) dupWinWrap.classList.add('hidden');
+      await apiPost('/api/duplicate', {
+        sourceType: 'display',
+        displayIndex: Number(dupDisp ? dupDisp.value : 0),
+        enabled: true,
+      });
+      toast('Duplicate สลับเป็นแชร์จอทั้งหมดแล้ว');
+      refreshStatus();
+    });
+  }
+
+  if (btnDupSrcWindow) {
+    btnDupSrcWindow.addEventListener('click', async () => {
+      draftWindowPicker.add('mirror');
+      btnDupSrcWindow.classList.add('active');
+      if (btnDupSrcDisplay) btnDupSrcDisplay.classList.remove('active');
+      if (dupDispWrap) dupDispWrap.classList.add('hidden');
+      if (dupWinWrap) dupWinWrap.classList.remove('hidden');
+      await refreshWindowsList(false);
+      const dup = lastState && lastState.duplicate;
+      if (dup && dup.windowHwnd && cachedWindows.some((w) => w.hwnd.toUpperCase() === dup.windowHwnd.toUpperCase())) {
+        draftWindowPicker.delete('mirror');
+        await apiPost('/api/duplicate', {
+          sourceType: 'window',
+          windowHwnd: dup.windowHwnd,
+          windowTitle: dup.windowTitle,
+          windowProcess: dup.windowProcess,
+          enabled: true,
+        });
+        toast('Duplicate สลับเป็นแชร์หน้าต่างโปรแกรมแล้ว');
+        refreshStatus();
+      }
+    });
+  }
+
+  if (btnDupWinRefresh) {
+    btnDupWinRefresh.addEventListener('click', async () => {
+      await refreshWindowsList(true);
+    });
+  }
+
+  if (btnDupWinReturn) {
+    btnDupWinReturn.addEventListener('click', async () => {
+      const hwnd = dupWin ? dupWin.value : '';
+      if (!hwnd || hwnd === '__missing__') {
+        toast('ยังไม่ได้เลือกหน้าต่างที่จะดึงกลับ', true);
+        return;
+      }
+      const res = await apiPost('/api/windows/return-primary', { hwnd });
+      if (res.ok && res.screens) applyLocalControlSnapshot(res.screens);
+      toast(res.ok ? 'ดึงหน้าต่างกลับจอหลักแล้ว' : (res.error || 'ดึงหน้าต่างไม่สำเร็จ'), !res.ok);
+      await refreshWindowsList(false);
+      refreshStatus();
+    });
+  }
+
+  if (dupWin) {
+    dupWin.addEventListener('pointerenter', () => refreshWindowsList(false, 2500));
+    dupWin.addEventListener('change', async () => {
+      const hwnd = dupWin.value;
+      if (!hwnd || hwnd === '__missing__') return;
+      const found = cachedWindows.find((w) => w.hwnd.toUpperCase() === hwnd.toUpperCase());
+      draftWindowPicker.delete('mirror');
+      await apiPost('/api/duplicate', {
+        sourceType: 'window',
+        windowHwnd: hwnd,
+        windowTitle: found ? found.title : '',
+        windowProcess: found ? found.processName : '',
+        enabled: true,
+      });
+      toast(`ย้าย/แสดงหน้าต่าง ${found ? (found.processName || found.title) : hwnd} บน DUPLICATE แล้ว`);
+      refreshStatus();
+    });
+  }
+
   if (dupDisp) {
     dupDisp.addEventListener('change', async () => {
-      await apiPost('/api/duplicate', { displayIndex: Number(dupDisp.value), enabled: true });
+      draftWindowPicker.delete('mirror');
+      await apiPost('/api/duplicate', { sourceType: 'display', displayIndex: Number(dupDisp.value), enabled: true });
       toast('เปลี่ยนจอต้นทาง Duplicate แล้ว');
       refreshStatus();
     });
@@ -724,6 +1904,7 @@
   document.getElementById('btn-dup-apply')?.addEventListener('click', async () => {
     const [w, h] = dupRes.value.split('x').map(Number);
     await apiPost('/api/duplicate', {
+      captureMode: dupCap ? dupCap.value : 'auto',
       width: w,
       height: h,
       fps: Number(dupFps.value),
@@ -733,6 +1914,253 @@
     });
     toast('บันทึกค่าละเอียดของ Duplicate แล้ว');
     refreshStatus();
+  });
+
+  // ===== Cast Source Picker Modal (Entire Screen OR Specific Program Window) =====
+  const castModal = document.getElementById('cast-picker-modal');
+  const castModalTarget = document.getElementById('cast-modal-target');
+  const castModalList = document.getElementById('cast-modal-list');
+  const castModalChannel = document.getElementById('cast-modal-channel');
+  const btnModalTabDisplay = document.getElementById('btn-modal-tab-display');
+  const btnModalTabWindow = document.getElementById('btn-modal-tab-window');
+  const btnModalRefresh = document.getElementById('btn-modal-refresh');
+  const btnCastModalClose = document.getElementById('btn-cast-modal-close');
+  const btnCastModalCancel = document.getElementById('btn-cast-modal-cancel');
+  const btnCastModalConfirm = document.getElementById('btn-cast-modal-confirm');
+  const btnRefreshWindowsCast = document.getElementById('btn-refresh-windows-cast');
+
+  let castModalState = {
+    open: false,
+    kind: 'browser', // 'browser' | 'dlna'
+    sessionId: '',
+    ip: '',
+    label: '',
+    mode: 'display', // 'display' | 'window'
+    selectedDisplayIndex: 0,
+    selectedWindowHwnd: '',
+  };
+
+  function closeCastPickerModal() {
+    castModalState.open = false;
+    if (castModal) castModal.classList.add('hidden');
+  }
+
+  function renderCastModalList() {
+    if (!castModalList) return;
+    if (btnModalTabDisplay) btnModalTabDisplay.classList.toggle('active', castModalState.mode === 'display');
+    if (btnModalTabWindow) btnModalTabWindow.classList.toggle('active', castModalState.mode === 'window');
+
+    if (castModalState.mode === 'display') {
+      const displays = (lastState && lastState.displays) || [];
+      if (!displays.length) {
+        castModalList.innerHTML = '<div class="empty-state">ไม่พบจอภาพบนเครื่อง</div>';
+        return;
+      }
+      castModalList.innerHTML = displays
+        .map((d) => {
+          const isSel = Number(castModalState.selectedDisplayIndex) === Number(d.index);
+          const posText = d.primary ? 'จอหลัก (Primary)' : `พิกัด ${d.x},${d.y}`;
+          return `
+          <button type="button" class="picker-option ${isSel ? 'selected' : ''}" data-pick-display="${d.index}">
+            <div class="picker-option-main">
+              <div class="picker-option-title">${escapeHtml(d.label)}</div>
+              <div class="picker-option-sub">
+                <span class="picker-proc-badge">Display ${d.index}</span>
+                <span>${d.width}×${d.height}</span>
+                <span>${escapeHtml(posText)}</span>
+                <span class="mono">${escapeHtml(d.deviceName || '')}</span>
+              </div>
+            </div>
+            <span class="muted" style="font-size:12px;">${isSel ? 'เลือกอยู่' : 'แชร์ทั้งจอ'}</span>
+          </button>`;
+        })
+        .join('');
+
+      castModalList.querySelectorAll('[data-pick-display]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          castModalState.selectedDisplayIndex = Number(btn.dataset.pickDisplay);
+          renderCastModalList();
+        });
+        btn.addEventListener('dblclick', () => {
+          castModalState.selectedDisplayIndex = Number(btn.dataset.pickDisplay);
+          confirmCastPickerModal();
+        });
+      });
+    } else {
+      const wins = cachedWindows || [];
+      if (!wins.length) {
+        castModalList.innerHTML = '<div class="empty-state">ไม่พบหน้าต่างโปรแกรมที่เปิดอยู่ — ลองเปิดโปรแกรมที่ต้องการแล้วกด "รีเฟรชรายการ"</div>';
+        return;
+      }
+      if (!castModalState.selectedWindowHwnd || !wins.some((w) => w.hwnd.toUpperCase() === castModalState.selectedWindowHwnd.toUpperCase())) {
+        castModalState.selectedWindowHwnd = wins[0].hwnd;
+      }
+      castModalList.innerHTML = wins
+        .map((w) => {
+          const isSel = castModalState.selectedWindowHwnd.toUpperCase() === w.hwnd.toUpperCase();
+          const thumbHtml = w.minimized
+            ? `<div class="picker-thumb-mini">ย่ออยู่</div>`
+            : `<div class="picker-thumb-mini"><img src="/api/windows/thumb?hwnd=${encodeURIComponent(w.hwnd)}&v=${thumbVersion}" alt="" loading="lazy" onerror="this.parentElement.textContent='APP'"></div>`;
+          return `
+          <button type="button" class="picker-option ${isSel ? 'selected' : ''}" data-pick-hwnd="${escapeHtml(w.hwnd)}">
+            ${thumbHtml}
+            <div class="picker-option-main">
+              <div class="picker-option-title" title="${escapeHtml(w.title)}">${escapeHtml(w.title)}</div>
+              <div class="picker-option-sub">
+                ${w.processName ? `<span class="picker-proc-badge">${escapeHtml(w.processName)}</span>` : ''}
+                <span>${w.width}×${w.height}</span>
+                <span>จอ ${w.displayIndex}</span>
+                ${w.minimized ? '<span style="color:#fcd34d;">ย่อหน้าต่างอยู่ (จะขยายอัตโนมัติ)</span>' : ''}
+              </div>
+            </div>
+            <span class="muted" style="font-size:12px;">${isSel ? 'เลือกอยู่' : 'หน้าต่างนี้'}</span>
+          </button>`;
+        })
+        .join('');
+
+      castModalList.querySelectorAll('[data-pick-hwnd]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          castModalState.selectedWindowHwnd = btn.dataset.pickHwnd;
+          renderCastModalList();
+        });
+        btn.addEventListener('dblclick', () => {
+          castModalState.selectedWindowHwnd = btn.dataset.pickHwnd;
+          confirmCastPickerModal();
+        });
+      });
+    }
+  }
+
+  async function openCastPickerModal({ kind, sessionId = '', ip = '', label = '', currentScreen = '' }) {
+    if (!castModal) return;
+    castModalState.open = true;
+    castModalState.kind = kind;
+    castModalState.sessionId = sessionId;
+    castModalState.ip = ip;
+    castModalState.label = label;
+
+    const runtimeMode = (lastState && lastState.runtimeMode) || 'extend';
+    const screens = (lastState && lastState.screens) || [];
+    const defaultChannel = currentScreen || 'mirror';
+
+    if (castModalTarget) {
+      castModalTarget.textContent = `ปลายทาง: ${label} (${kind === 'dlna' ? 'UPnP/DLNA' : 'Offline WebRTC'})`;
+    }
+
+    if (castModalChannel) {
+      const chOpts = ['<option value="mirror">DUPLICATE (แชร์ได้หลายเครื่อง)</option>'];
+      if (runtimeMode !== 'duplicate') {
+        screens.forEach((s) => {
+          chOpts.push(`<option value="${escapeHtml(s.id)}">${escapeHtml(s.id.toUpperCase())} (${escapeHtml(s.name)})</option>`);
+        });
+      }
+      castModalChannel.innerHTML = chOpts.join('');
+      castModalChannel.value = Array.from(castModalChannel.options).some((o) => o.value === defaultChannel)
+        ? defaultChannel
+        : 'mirror';
+    }
+
+    const activeCfg = defaultChannel === 'mirror'
+      ? (lastState && lastState.duplicate)
+      : screens.find((s) => s.id === defaultChannel);
+    castModalState.mode = activeCfg && activeCfg.sourceType === 'window' ? 'window' : 'display';
+    castModalState.selectedDisplayIndex = activeCfg ? (Number(activeCfg.displayIndex) || 0) : 0;
+    castModalState.selectedWindowHwnd = (activeCfg && activeCfg.windowHwnd) || '';
+
+    castModal.classList.remove('hidden');
+    if (castModalList) {
+      castModalList.innerHTML = '<div class="empty-state">กำลังโหลดรายการจอภาพและหน้าต่างโปรแกรม...</div>';
+    }
+    await refreshWindowsList(false);
+    renderCastModalList();
+  }
+
+  async function confirmCastPickerModal() {
+    if (!castModalState.open) return;
+    const screenId = (castModalChannel && castModalChannel.value) || 'mirror';
+    let source;
+    let descLabel = '';
+
+    if (castModalState.mode === 'window') {
+      const win = cachedWindows.find(
+        (w) => w.hwnd.toUpperCase() === (castModalState.selectedWindowHwnd || '').toUpperCase()
+      );
+      if (!win) {
+        toast('กรุณาเลือกหน้าต่างโปรแกรมที่ต้องการ Cast', true);
+        return;
+      }
+      source = {
+        sourceType: 'window',
+        windowHwnd: win.hwnd,
+        windowTitle: win.title,
+        windowProcess: win.processName,
+      };
+      descLabel = `หน้าต่าง ${win.processName ? `[${win.processName}] ` : ''}${win.title}`;
+    } else {
+      const displays = (lastState && lastState.displays) || [];
+      const disp = displays.find((d) => Number(d.index) === Number(castModalState.selectedDisplayIndex)) || displays[0];
+      source = {
+        sourceType: 'display',
+        displayIndex: disp ? Number(disp.index) : 0,
+      };
+      descLabel = disp ? `ทั้งจอ (${disp.label})` : `ทั้งจอ (Display ${source.displayIndex})`;
+    }
+
+    if (btnCastModalConfirm) btnCastModalConfirm.disabled = true;
+    try {
+      const endpoint = castModalState.kind === 'dlna' ? '/api/tvs/dlna-cast' : '/api/tvs/push-cast';
+      const payload = castModalState.kind === 'dlna'
+        ? { ip: castModalState.ip, screenId, source }
+        : { sessionId: castModalState.sessionId, screenId, source };
+      const res = await apiPost(endpoint, payload);
+      if (res.ok) {
+        draftWindowPicker.delete(screenId);
+        if (res.screens) {
+          applyLocalControlSnapshot(res.screens);
+        } else if (source.sourceType === 'window' && screenId && screenId !== 'mirror') {
+          const stRes = await apiPost(`/api/standby/screen/${screenId}`, { standby: false });
+          if (stRes.ok && stRes.screens) applyLocalControlSnapshot(stRes.screens);
+        }
+        toast(`เริ่ม Cast ${descLabel} ไปยัง ${castModalState.label} แล้ว`);
+        closeCastPickerModal();
+        refreshStatus();
+      } else {
+        toast(res.error || 'สั่ง Cast ไม่สำเร็จ', true);
+      }
+    } finally {
+      if (btnCastModalConfirm) btnCastModalConfirm.disabled = false;
+    }
+  }
+
+  btnModalTabDisplay?.addEventListener('click', () => {
+    castModalState.mode = 'display';
+    renderCastModalList();
+  });
+
+  btnModalTabWindow?.addEventListener('click', async () => {
+    castModalState.mode = 'window';
+    renderCastModalList();
+    await refreshWindowsList(false);
+    renderCastModalList();
+  });
+
+  btnModalRefresh?.addEventListener('click', async () => {
+    await refreshWindowsList(true);
+    renderCastModalList();
+  });
+
+  btnCastModalClose?.addEventListener('click', closeCastPickerModal);
+  btnCastModalCancel?.addEventListener('click', closeCastPickerModal);
+  btnCastModalConfirm?.addEventListener('click', confirmCastPickerModal);
+  castModal?.addEventListener('click', (e) => {
+    if (e.target === castModal) closeCastPickerModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && castModalState.open) closeCastPickerModal();
+  });
+
+  btnRefreshWindowsCast?.addEventListener('click', async () => {
+    await refreshWindowsList(true);
   });
 
   document.getElementById('btn-dup-auto')?.addEventListener('click', async () => {
@@ -884,16 +2312,17 @@
   function formatKeepAliveDiag(ka) {
     if (!ka) return '';
     if (ka.waitingForIp) {
-      return 'รออุปกรณ์เครื่องแรกเกาะ Wi-Fi เพื่อให้ Windows เปิด IP 192.168.137.1 (ระบบจะจับพอร์ต DNS/Portal อัตโนมัติทันที)';
+      return 'รออุปกรณ์เครื่องแรกเกาะ Wi-Fi เพื่อให้ Windows เปิด IP 192.168.137.1 (ระบบจะจับพอร์ต DNS/204 อัตโนมัติทันที)';
     }
     const dnsTxt = ka.dnsActive
       ? (ka.dnsMode === 'ics-hosts' ? 'DNS: พร้อม (ICS Hosts)' : 'DNS: พร้อม (UDP 53)')
       : `DNS: ไม่พร้อม (${ka.dnsError || ka.dnsMode || 'off'})`;
     const httpTxt = ka.httpActive
-      ? (ka.captivePopup ? 'Portal: พร้อมเด้งอัตโนมัติ' : 'Keep-Alive: ตอบ 204 ทันที')
+      ? (ka.captivePopup ? 'Portal มือถือ + TV-Safe 204' : 'โหมดกันทีวีหลุด (Silent 204)')
       : `Port 80: ไม่พร้อม (${ka.httpError || 'off'})`;
-    const httpsTxt = ka.httpsRejectActive ? ' · Port 443: Fast-Reset' : '';
-    return `${dnsTxt} · ${httpTxt}${httpsTxt}`;
+    const httpsTxt = ka.httpsRejectActive ? ' · Port 443: Fast-RST' : '';
+    const probesTxt = ka.probesServed > 0 ? ` · ตอบเช็กเน็ตแล้ว ${ka.probesServed} ครั้ง` : '';
+    return `${dnsTxt} · ${httpTxt}${httpsTxt}${probesTxt}`;
   }
 
   function updateHotspotUi(h) {
@@ -903,7 +2332,7 @@
 
     if (inpHotspotSsid && document.activeElement !== inpHotspotSsid && h.ssid) inpHotspotSsid.value = h.ssid;
     if (inpHotspotPass && document.activeElement !== inpHotspotPass && h.password) inpHotspotPass.value = h.password;
-    if (chkHotspotCaptive && document.activeElement !== chkHotspotCaptive) chkHotspotCaptive.checked = h.captivePopup !== false;
+    if (chkHotspotCaptive && document.activeElement !== chkHotspotCaptive) chkHotspotCaptive.checked = Boolean(h.captivePopup);
 
     if (btnHotspotStart) btnHotspotStart.classList.toggle('hidden', running || starting);
     if (btnHotspotStop) btnHotspotStop.classList.toggle('hidden', !(running || starting));
@@ -938,7 +2367,7 @@
   async function startHotspotAction() {
     const ssid = (inpHotspotSsid && inpHotspotSsid.value.trim()) || 'LAN-Extend-TV';
     const password = (inpHotspotPass && inpHotspotPass.value.trim()) || '12345678';
-    const captivePopup = chkHotspotCaptive ? chkHotspotCaptive.checked : true;
+    const captivePopup = chkHotspotCaptive ? chkHotspotCaptive.checked : false;
     if (password.length < 8) {
       toast('รหัสผ่าน Wi-Fi ต้องมีอย่างน้อย 8 ตัวอักษร', true);
       return;
@@ -952,7 +2381,7 @@
   chkHotspotCaptive?.addEventListener('change', async () => {
     const enabled = chkHotspotCaptive.checked;
     await apiPost('/api/hotspot/settings', { captivePopup: enabled });
-    toast(enabled ? 'เปิดเด้งหน้าเว็บอัตโนมัติ (Captive Portal) แล้ว' : 'ปิด Captive Portal (โหมดตอบ 204 ทันทีอย่างเดียว)');
+    toast(enabled ? 'เปิดเด้งหน้าเว็บอัตโนมัติบนมือถือแล้ว (Android TV ยังคงได้รับ Silent 204)' : 'เปิดโหมดกันทีวีหลุด (Silent 204 ทุกเครื่อง)');
     refreshStatus();
   });
 
@@ -1027,7 +2456,7 @@
     try {
       const res = await apiPost('/api/tvs/scan');
       if (res.ok) {
-        renderCastLists(res.browserTvs, res.discoveredTvs, (lastState && lastState.screens) || []);
+        renderCastLists(res.browserTvs, res.discoveredTvs, (lastState && lastState.screens) || [], (lastState && lastState.runtimeMode) || 'extend');
         toast(`พบ TV เปิดเว็บ ${res.browserTvs.length} เครื่อง · วงแลน ${res.discoveredTvs.length} เครื่อง`);
       } else {
         toast(res.error || 'สแกนไม่สำเร็จ', true);

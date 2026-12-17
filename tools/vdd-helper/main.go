@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -24,9 +25,12 @@ var (
 	kernel32                      = syscall.NewLazyDLL("kernel32.dll")
 	procSetProcessDpiAwarenessCtx = user32.NewProc("SetProcessDpiAwarenessContext")
 	procEnumWindows               = user32.NewProc("EnumWindows")
+	procFindWindowExW             = user32.NewProc("FindWindowExW")
 	procIsWindowVisible           = user32.NewProc("IsWindowVisible")
+	procIsWindow                  = user32.NewProc("IsWindow")
 	procIsIconic                  = user32.NewProc("IsIconic")
 	procIsZoomed                  = user32.NewProc("IsZoomed")
+	procPrintWindow               = user32.NewProc("PrintWindow")
 	procGetWindowRect             = user32.NewProc("GetWindowRect")
 	procGetWindowTextW            = user32.NewProc("GetWindowTextW")
 	procGetClassNameW             = user32.NewProc("GetClassNameW")
@@ -40,6 +44,7 @@ var (
 	procGetDC                     = user32.NewProc("GetDC")
 	procReleaseDC                 = user32.NewProc("ReleaseDC")
 	procCreateCompatibleDC        = gdi32.NewProc("CreateCompatibleDC")
+	procCreateCompatibleBitmap    = gdi32.NewProc("CreateCompatibleBitmap")
 	procDeleteDC                  = gdi32.NewProc("DeleteDC")
 	procCreateDIBSection          = gdi32.NewProc("CreateDIBSection")
 	procSelectObject              = gdi32.NewProc("SelectObject")
@@ -139,42 +144,48 @@ func rescueWindowsToPrimary() RescueResult {
 	workH := priWork.Bottom - priWork.Top
 	res := RescueResult{Windows: []string{}}
 	stagger := int32(0)
+	seen := make(map[uintptr]bool, 64)
 
-	cb := syscall.NewCallback(func(hwnd uintptr, lparam uintptr) uintptr {
+	handleHwnd := func(hwnd uintptr) {
+		if hwnd == 0 || seen[hwnd] {
+			return
+		}
+		seen[hwnd] = true
+
 		vis, _, _ := procIsWindowVisible.Call(hwnd)
 		if vis == 0 {
-			return 1
+			return
 		}
 		iconic, _, _ := procIsIconic.Call(hwnd)
 		if iconic != 0 {
-			return 1
-		}
-
-		// Skip tool windows / overlays
-		idx := ^uintptr(19) // -20 = GWL_EXSTYLE
-		exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, idx)
-		if (exStyle & WS_EX_TOOLWINDOW) != 0 {
-			return 1
+			return
 		}
 
 		cls := getClassName(hwnd)
 		if skipClasses[cls] {
-			return 1
+			return
 		}
 		title := strings.TrimSpace(getWindowText(hwnd))
 		if title == "" {
-			return 1
+			return
 		}
 
 		var r RECT
 		ok, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&r)))
 		if ok == 0 {
-			return 1
+			return
 		}
 		w := r.Right - r.Left
 		h := r.Bottom - r.Top
 		if w < 50 || h < 50 {
-			return 1
+			return
+		}
+
+		// Skip small tool windows / overlays (keep large fullscreen media players)
+		idx := ^uintptr(19) // -20 = GWL_EXSTYLE
+		exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, idx)
+		if (exStyle&WS_EX_TOOLWINDOW) != 0 && (w < 640 || h < 360) {
+			return
 		}
 
 		// Check if window center is OUTSIDE the primary monitor
@@ -182,7 +193,7 @@ func rescueWindowsToPrimary() RescueResult {
 		cy := (r.Top + r.Bottom) / 2
 		onPrimary := cx >= priMon.Left && cx < priMon.Right && cy >= priMon.Top && cy < priMon.Bottom
 		if onPrimary {
-			return 1
+			return
 		}
 
 		zoomed, _, _ := procIsZoomed.Call(hwnd)
@@ -231,10 +242,26 @@ func rescueWindowsToPrimary() RescueResult {
 
 		res.Rescued++
 		res.Windows = append(res.Windows, title)
+	}
+
+	cb := syscall.NewCallback(func(hwnd uintptr, lparam uintptr) uintptr {
+		handleHwnd(hwnd)
 		return 1
 	})
 
 	procEnumWindows.Call(cb, 0)
+
+	// Also rescue band>1 fullscreen UWP apps (e.g. fullscreen Windows 11 Media Player) hidden from EnumWindows
+	if clsAfw, err := syscall.UTF16PtrFromString("ApplicationFrameWindow"); err == nil {
+		var cur uintptr
+		for guard := 0; guard < 64; guard++ {
+			cur, _, _ = procFindWindowExW.Call(0, cur, uintptr(unsafe.Pointer(clsAfw)), 0)
+			if cur == 0 {
+				break
+			}
+			handleHwnd(cur)
+		}
+	}
 	return res
 }
 
@@ -401,6 +428,185 @@ func captureRectToJpeg(x, y, sw, sh, dw, dh int, outPath string) error {
 	return os.Rename(tmpPath, outPath)
 }
 
+const PW_RENDERFULLCONTENT = 0x00000002
+
+func captureWindowToJpeg(hwnd uintptr, dw, dh int, outPath string) error {
+	if dw < 64 {
+		dw = 320
+	}
+	if dh < 36 {
+		dh = 180
+	}
+	valid, _, _ := procIsWindow.Call(hwnd)
+	if valid == 0 {
+		return fmt.Errorf("window not found")
+	}
+	iconic, _, _ := procIsIconic.Call(hwnd)
+	if iconic != 0 {
+		return fmt.Errorf("minimized")
+	}
+
+	var rc RECT
+	ok, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+	if ok == 0 {
+		return fmt.Errorf("GetWindowRect failed")
+	}
+	sw := int(rc.Right - rc.Left)
+	sh := int(rc.Bottom - rc.Top)
+	if sw < 32 || sh < 32 {
+		return fmt.Errorf("window too small")
+	}
+
+	hdcScreen, _, _ := procGetDC.Call(0)
+	if hdcScreen == 0 {
+		return fmt.Errorf("GetDC failed")
+	}
+	defer procReleaseDC.Call(0, hdcScreen)
+
+	hdcSrc, _, _ := procCreateCompatibleDC.Call(hdcScreen)
+	if hdcSrc == 0 {
+		return fmt.Errorf("CreateCompatibleDC src failed")
+	}
+	defer procDeleteDC.Call(hdcSrc)
+
+	hBmpSrc, _, _ := procCreateCompatibleBitmap.Call(hdcScreen, uintptr(sw), uintptr(sh))
+	if hBmpSrc == 0 {
+		return fmt.Errorf("CreateCompatibleBitmap failed")
+	}
+	defer procDeleteObject.Call(hBmpSrc)
+	oldSrc, _, _ := procSelectObject.Call(hdcSrc, hBmpSrc)
+	defer procSelectObject.Call(hdcSrc, oldSrc)
+
+	pwOk, _, _ := procPrintWindow.Call(hwnd, hdcSrc, PW_RENDERFULLCONTENT)
+	if pwOk == 0 {
+		pwOk, _, _ = procPrintWindow.Call(hwnd, hdcSrc, 0)
+	}
+
+	hdcDst, _, _ := procCreateCompatibleDC.Call(hdcScreen)
+	if hdcDst == 0 {
+		return fmt.Errorf("CreateCompatibleDC dst failed")
+	}
+	defer procDeleteDC.Call(hdcDst)
+
+	var bmi BITMAPINFO
+	bmi.BmiHeader.BiSize = uint32(unsafe.Sizeof(bmi.BmiHeader))
+	bmi.BmiHeader.BiWidth = int32(dw)
+	bmi.BmiHeader.BiHeight = -int32(dh) // top-down DIB
+	bmi.BmiHeader.BiPlanes = 1
+	bmi.BmiHeader.BiBitCount = 32
+	bmi.BmiHeader.BiCompression = BI_RGB
+
+	var bitsPtr uintptr
+	hBmpDst, _, _ := procCreateDIBSection.Call(
+		hdcDst,
+		uintptr(unsafe.Pointer(&bmi)),
+		DIB_RGB_COLORS,
+		uintptr(unsafe.Pointer(&bitsPtr)),
+		0, 0,
+	)
+	if hBmpDst == 0 || bitsPtr == 0 {
+		return fmt.Errorf("CreateDIBSection dst failed")
+	}
+	defer procDeleteObject.Call(hBmpDst)
+	oldDst, _, _ := procSelectObject.Call(hdcDst, hBmpDst)
+	defer procSelectObject.Call(hdcDst, oldDst)
+
+	raw := unsafe.Slice((*byte)(unsafe.Pointer(bitsPtr)), dw*dh*4)
+	// Fill sleek dark background (#121216) for letterbox/pillarbox margins
+	for i := 0; i < len(raw); i += 4 {
+		raw[i] = 22   // B
+		raw[i+1] = 18 // G
+		raw[i+2] = 18 // R
+		raw[i+3] = 255
+	}
+
+	// Preserve aspect ratio inside dw x dh
+	scaleX := float64(dw) / float64(sw)
+	scaleY := float64(dh) / float64(sh)
+	scale := scaleX
+	if scaleY < scale {
+		scale = scaleY
+	}
+	fitW := int(float64(sw)*scale + 0.5)
+	fitH := int(float64(sh)*scale + 0.5)
+	if fitW < 1 {
+		fitW = 1
+	}
+	if fitH < 1 {
+		fitH = 1
+	}
+	offX := (dw - fitW) / 2
+	offY := (dh - fitH) / 2
+
+	procSetStretchBltMode.Call(hdcDst, HALFTONE)
+	if pwOk != 0 {
+		procStretchBlt.Call(
+			hdcDst,
+			uintptr(offX), uintptr(offY), uintptr(fitW), uintptr(fitH),
+			hdcSrc,
+			0, 0, uintptr(sw), uintptr(sh),
+			SRCCOPY,
+		)
+	} else {
+		procStretchBlt.Call(
+			hdcDst,
+			uintptr(offX), uintptr(offY), uintptr(fitW), uintptr(fitH),
+			hdcScreen,
+			uintptr(rc.Left), uintptr(rc.Top), uintptr(sw), uintptr(sh),
+			SRCCOPY,
+		)
+	}
+
+	// Detect completely black capture inside the drawn rect and fallback to screen composite region
+	nonZero := 0
+	sampleStep := 7
+	for y := offY + 4; y < offY+fitH-4; y += sampleStep {
+		for x := offX + 4; x < offX+fitW-4; x += sampleStep {
+			idx := (y*dw + x) * 4
+			if idx+2 < len(raw) && (raw[idx] > 4 || raw[idx+1] > 4 || raw[idx+2] > 4) {
+				nonZero++
+				if nonZero >= 6 {
+					break
+				}
+			}
+		}
+		if nonZero >= 6 {
+			break
+		}
+	}
+	if nonZero < 6 && pwOk != 0 {
+		procStretchBlt.Call(
+			hdcDst,
+			uintptr(offX), uintptr(offY), uintptr(fitW), uintptr(fitH),
+			hdcScreen,
+			uintptr(rc.Left), uintptr(rc.Top), uintptr(sw), uintptr(sh),
+			SRCCOPY,
+		)
+	}
+
+	img := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	for i := 0; i < len(raw); i += 4 {
+		img.Pix[i] = raw[i+2]
+		img.Pix[i+1] = raw[i+1]
+		img.Pix[i+2] = raw[i]
+		img.Pix[i+3] = 255
+	}
+
+	_ = os.MkdirAll(filepath.Dir(outPath), 0755)
+	tmpPath := outPath + ".tmp"
+	f, err := os.Create(tmpPath)
+	if err != nil {
+		return err
+	}
+	err = jpeg.Encode(f, img, &jpeg.Options{Quality: 74})
+	_ = f.Close()
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, outPath)
+}
+
 type VddDeviceInfo struct {
 	Found      bool   `json:"deviceFound"`
 	InstanceID string `json:"instanceId"`
@@ -448,7 +654,19 @@ func findVddDevice() VddDeviceInfo {
 }
 
 func runPnpUtil(args ...string) (string, error) {
-	cmd := exec.Command("pnputil.exe", args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "pnputil.exe", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func runPsPnpAction(verb string, instanceId string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	psCmd := fmt.Sprintf("%s-PnpDevice -InstanceId '%s' -Confirm:$false -ErrorAction Stop", verb, strings.ReplaceAll(instanceId, "'", "''"))
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psCmd)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
@@ -608,8 +826,19 @@ func main() {
 			time.Sleep(800 * time.Millisecond)
 		}
 		pnpOut, pnpErr := runPnpUtil("/enable-device", dev.InstanceID)
+		mid := findVddDevice()
+		if pnpErr != nil || !strings.EqualFold(mid.Status, "Started") {
+			// Fallback to PowerShell Enable-PnpDevice if pnputil timed out or failed
+			psOut, psErr := runPsPnpAction("Enable", dev.InstanceID)
+			if psErr == nil {
+				pnpErr = nil
+				pnpOut = psOut
+			} else if pnpOut == "" {
+				pnpOut = psOut
+			}
+		}
 
-		// Wait up to 6s for first-ever PnP virtual monitor installation, and force Windows EXTEND topology!
+		// Wait up to 6s for PnP virtual monitor enumeration, and apply Windows EXTEND topology if needed
 		targetMons := 1 + n
 		curMons := getActiveMonitorCount()
 		for i := 0; i < 20; i++ {
@@ -618,14 +847,14 @@ func main() {
 			if curMons >= targetMons {
 				break
 			}
-			// On fresh laptops defaulted to "PC screen only" or "Duplicate", apply Win+P -> Extend automatically!
-			if i == 3 || i == 9 || i == 15 {
+			// On laptops defaulted to "PC screen only" or "Duplicate", apply Win+P -> Extend automatically!
+			if i == 5 || i == 14 {
 				forceExtendTopology()
 			}
 		}
 
 		after := findVddDevice()
-		ok := pnpErr == nil && strings.EqualFold(after.Status, "Started")
+		ok := strings.EqualFold(after.Status, "Started")
 
 		out := map[string]any{
 			"ok":             ok,
@@ -658,6 +887,34 @@ func main() {
 		dh, _ := strconv.Atoi(os.Args[7])
 		outPath := os.Args[8]
 		err := captureRectToJpeg(x, y, sw, sh, dw, dh, outPath)
+		if err != nil {
+			fmt.Printf(`{"ok":false,"error":%q}`+"\n", err.Error())
+			os.Exit(1)
+		}
+		fmt.Println(`{"ok":true}`)
+
+	case "win-thumb":
+		// Usage: vdd-helper win-thumb hwndHexOrDec dw dh outPath
+		if len(os.Args) < 6 {
+			fmt.Println(`{"ok":false,"error":"usage: win-thumb hwnd dw dh outPath"}`)
+			os.Exit(1)
+		}
+		hwndStr := strings.TrimSpace(os.Args[2])
+		var hwndVal uint64
+		var parseErr error
+		if strings.HasPrefix(strings.ToLower(hwndStr), "0x") {
+			hwndVal, parseErr = strconv.ParseUint(hwndStr[2:], 16, 64)
+		} else {
+			hwndVal, parseErr = strconv.ParseUint(hwndStr, 10, 64)
+		}
+		if parseErr != nil || hwndVal == 0 {
+			fmt.Println(`{"ok":false,"error":"invalid hwnd"}`)
+			os.Exit(1)
+		}
+		dw, _ := strconv.Atoi(os.Args[3])
+		dh, _ := strconv.Atoi(os.Args[4])
+		outPath := os.Args[5]
+		err := captureWindowToJpeg(uintptr(hwndVal), dw, dh, outPath)
 		if err != nil {
 			fmt.Printf(`{"ok":false,"error":%q}`+"\n", err.Error())
 			os.Exit(1)

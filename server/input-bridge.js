@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 
@@ -36,16 +37,31 @@ class InputBridge {
     this.proc = null;
     this.stopping = false;
     this.enabled = true;
+    this.missingWarned = false;
     this.clients = new Map(); // socket -> { screenId, sessionId }
   }
 
   start() {
     if (this.proc || this.stopping) return;
+    if (!fs.existsSync(this.agentPath)) {
+      if (!this.missingWarned) {
+        this.missingWarned = true;
+        console.warn(`[InputBridge] Warning: ${this.agentPath} not found. Run scripts\\build-tools.ps1 to enable remote mouse/keyboard control.`);
+      }
+      return;
+    }
     const proc = spawn(this.agentPath, [], {
       stdio: ['pipe', 'ignore', 'ignore'],
       windowsHide: true,
     });
     this.proc = proc;
+    proc.on('error', (err) => {
+      if (this.proc === proc) this.proc = null;
+      if (!this.missingWarned) {
+        this.missingWarned = true;
+        console.warn(`[InputBridge] Failed to start input-agent.exe: ${err.message}`);
+      }
+    });
     proc.on('exit', () => {
       if (this.proc === proc) this.proc = null;
       if (!this.stopping) {
@@ -70,6 +86,47 @@ class InputBridge {
     const idx = screen ? Number(screen.displayIndex) || 0 : 0;
     const displays = this.manager.displays || [];
     return displays[idx] || displays[0] || { x: 0, y: 0, width: 1920, height: 1080 };
+  }
+
+  _mapNormalizedToPoint(screenId, nx, ny) {
+    const screen = screenId === 'mirror'
+      ? this.manager.getDuplicateConfig()
+      : this.manager.settings.screens.find((s) => s.id === screenId);
+
+    if (screen && screen.sourceType === 'window' && this.manager.windowBounds) {
+      const winRegion = this.manager.windowBounds.get(screenId);
+      if (winRegion && winRegion.width > 0 && winRegion.height > 0) {
+        const w = this.manager.workers.get(screenId);
+        const eff = (w && w.effectiveParams) || this.manager.resolveEffectiveParams(screen);
+        const outW = Math.max(64, Number(eff.width) || 1920);
+        const outH = Math.max(64, Number(eff.height) || 1080);
+        const scale = Math.min(outW / winRegion.width, outH / winRegion.height);
+        const fracW = (winRegion.width * scale) / outW;
+        const fracH = (winRegion.height * scale) / outH;
+        const padX = (1 - fracW) / 2;
+        const padY = (1 - fracH) / 2;
+        const wx = Math.max(0, Math.min(1, (nx - padX) / Math.max(0.001, fracW)));
+        const wy = Math.max(0, Math.min(1, (ny - padY) / Math.max(0.001, fracH)));
+        const minX = winRegion.absX + 2;
+        const maxX = winRegion.absX + Math.max(4, winRegion.width - 3);
+        const minY = winRegion.absY + 2;
+        const maxY = winRegion.absY + Math.max(4, winRegion.height - 3);
+        return {
+          x: Math.max(minX, Math.min(maxX, Math.round(winRegion.absX + wx * (winRegion.width - 1)))),
+          y: Math.max(minY, Math.min(maxY, Math.round(winRegion.absY + wy * (winRegion.height - 1)))),
+        };
+      }
+    }
+
+    const disp = this._resolveDisplayForScreen(screenId);
+    const minX = disp.x + 2;
+    const maxX = disp.x + Math.max(4, disp.width - 3);
+    const minY = disp.y + 2;
+    const maxY = disp.y + Math.max(4, disp.height - 3);
+    return {
+      x: Math.max(minX, Math.min(maxX, Math.round(disp.x + nx * (disp.width - 1)))),
+      y: Math.max(minY, Math.min(maxY, Math.round(disp.y + ny * (disp.height - 1)))),
+    };
   }
 
   _handleCommand(screenId, msg, isSpecial = false) {
@@ -107,16 +164,10 @@ class InputBridge {
         return;
       }
 
-      // Single-screen mode: strictly clamped INSIDE that screen's bounds (2px inner margin)
-      const disp = this._resolveDisplayForScreen(screenId);
+      // Single-screen or window mode: strictly clamped INSIDE that screen/window's bounds (2px inner margin)
       const nx = Math.max(0, Math.min(1, Number(msg.nx) || 0));
       const ny = Math.max(0, Math.min(1, Number(msg.ny) || 0));
-      const minX = disp.x + 2;
-      const maxX = disp.x + Math.max(4, disp.width - 3);
-      const minY = disp.y + 2;
-      const maxY = disp.y + Math.max(4, disp.height - 3);
-      const x = Math.max(minX, Math.min(maxX, Math.round(disp.x + nx * (disp.width - 1))));
-      const y = Math.max(minY, Math.min(maxY, Math.round(disp.y + ny * (disp.height - 1))));
+      const { x, y } = this._mapNormalizedToPoint(screenId, nx, ny);
       this.sendToAgent({
         t: msg.t,
         x,

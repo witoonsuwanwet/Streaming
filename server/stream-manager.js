@@ -2,17 +2,60 @@
 
 const fs = require('fs');
 const http = require('http');
+const net = require('net');
+const dgram = require('dgram');
 const path = require('path');
 const { spawn, execFile, execFileSync } = require('child_process');
+
+function isTcpPortFree(host, port) {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once('error', () => resolve(false));
+    srv.once('listening', () => srv.close(() => resolve(true)));
+    try {
+      srv.listen(port, host);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function isUdpPortFree(host, port) {
+  return new Promise((resolve) => {
+    const sock = dgram.createSocket('udp4');
+    sock.unref();
+    sock.once('error', () => {
+      try { sock.close(); } catch {}
+      resolve(false);
+    });
+    sock.once('listening', () => sock.close(() => resolve(true)));
+    try {
+      sock.bind(port, host);
+    } catch {
+      try { sock.close(); } catch {}
+      resolve(false);
+    }
+  });
+}
 const { getLanAddresses } = require('./network');
 const { listWindowsDisplays } = require('./displays');
+const {
+  listWindows,
+  restoreWindow,
+  moveWindowToDisplay,
+  matchWindowTarget,
+  computeWindowCaptureRegion,
+  normalizeHwnd,
+} = require('./windows');
 const { detectGpus, classifyHardware, computeAutoStreamProfile } = require('./hardware-profile');
 
 class StreamManager {
   constructor({ rootDir, settings }) {
     this.rootDir = rootDir;
     this.binDir = path.join(rootDir, 'bin');
-    this.ffmpegPath = path.join(this.binDir, 'ffmpeg.exe');
+    const localFfmpeg = path.join(this.binDir, 'ffmpeg.exe');
+    this.ffmpegPath = fs.existsSync(localFfmpeg) ? localFfmpeg : 'ffmpeg';
     this.webrtcEnginePath = path.join(this.binDir, 'webrtc-engine.exe');
     this.audioCapturePath = path.join(this.binDir, 'audio-capture.exe');
 
@@ -21,11 +64,19 @@ class StreamManager {
     this.availableEncoders = [];
     this.hardware = null;
     this.displays = [];
+    this.windows = [];
+    this.windowBounds = new Map();     // screenId -> { hwnd, title, processName, pid, displayIndex, displayInfo, absX, absY, relX, relY, width, height, updatedAt }
+    this.spawnGenerations = new Map(); // screenId -> generation counter to prevent async spawn races
+    this.windowTrackerTimer = null;
+    this.windowTrackerBusy = false;
     this.audioDevices = [];
 
     this.engineProc = null;
     this.engineStatus = 'stopped';
     this.engineError = null;
+    this.activeWebrtcHttpPort = Number(settings.webrtcHttpPort) || 8889;
+    this.activeWebrtcMediaPort = Number(settings.webrtcMediaPort) || 8189;
+    this.onWebRtcPortsChanged = null;
 
     this.audioCaptureProc = null;
     this.audioFfmpegProc = null;
@@ -73,7 +124,11 @@ class StreamManager {
       this.settings.duplicate = {
         enabled: true,
         name: 'Duplicate (แชร์จอเดียวกัน)',
+        sourceType: 'display',
         displayIndex: 0,
+        windowHwnd: '',
+        windowTitle: '',
+        windowProcess: '',
         captureMode: 'auto',
         width: 1920,
         height: 1080,
@@ -86,19 +141,66 @@ class StreamManager {
     const d = this.settings.duplicate;
     d.id = 'mirror';
     if (typeof d.enabled !== 'boolean') d.enabled = true;
+    d.sourceType = d.sourceType === 'window' ? 'window' : 'display';
     if (typeof d.displayIndex !== 'number') d.displayIndex = 0;
+    if (typeof d.windowHwnd !== 'string') d.windowHwnd = '';
+    if (typeof d.windowTitle !== 'string') d.windowTitle = '';
+    if (typeof d.windowProcess !== 'string') d.windowProcess = '';
     if (!d.audioMode) d.audioMode = 'system';
     if (typeof d.allowControl !== 'boolean') d.allowControl = false;
+    if (typeof d.audioVolume !== 'number' || !Number.isFinite(d.audioVolume)) d.audioVolume = 100;
+    d.audioVolume = Math.max(0, Math.min(100, Math.round(d.audioVolume)));
+    if (typeof d.audioMuted !== 'boolean') d.audioMuted = false;
+    if (typeof d.standby !== 'boolean') d.standby = false;
     return d;
+  }
+
+  getStandbyConfig() {
+    if (!this.settings.standby || typeof this.settings.standby !== 'object') {
+      this.settings.standby = {};
+    }
+    const st = this.settings.standby;
+    if (typeof st.title !== 'string') st.title = 'RECRUIT TRAINING CENTER ACADEMIC SYSTEM';
+    if (typeof st.subtitle !== 'string') st.subtitle = 'กรุณารอสักครู่ — กำลังเตรียมการนำเสนอ';
+    if (typeof st.showClock !== 'boolean') st.showClock = true;
+    if (!['executive', 'clean', 'dark'].includes(st.theme)) st.theme = 'executive';
+    if (typeof st.logoUrl !== 'string' || !st.logoUrl.trim()) st.logoUrl = '/standby-logo.png';
+    if (typeof st.logoUpdatedAt !== 'number') st.logoUpdatedAt = 0;
+    return st;
+  }
+
+  _normalizeScreenSource(screen) {
+    if (!screen) return null;
+    if (typeof screen.audioVolume !== 'number' || !Number.isFinite(screen.audioVolume)) screen.audioVolume = 100;
+    screen.audioVolume = Math.max(0, Math.min(100, Math.round(screen.audioVolume)));
+    if (typeof screen.audioMuted !== 'boolean') screen.audioMuted = false;
+    if (typeof screen.standby !== 'boolean') screen.standby = false;
+
+    // Extend virtual displays (tv1..N) always stream their full display untouched;
+    // selecting a program simply moves that window onto that virtual display.
+    if (screen.id !== 'mirror') {
+      screen.sourceType = 'display';
+      screen.windowHwnd = '';
+      screen.windowTitle = '';
+      screen.windowProcess = '';
+      return screen;
+    }
+    screen.sourceType = screen.sourceType === 'window' ? 'window' : 'display';
+    if (typeof screen.windowHwnd !== 'string') screen.windowHwnd = '';
+    if (typeof screen.windowTitle !== 'string') screen.windowTitle = '';
+    if (typeof screen.windowProcess !== 'string') screen.windowProcess = '';
+    return screen;
   }
 
   _getScreenConfig(screenId) {
     if (screenId === 'mirror') return this.getDuplicateConfig();
-    return this.settings.screens.find((s) => s.id === screenId) || null;
+    const s = this.settings.screens.find((item) => item.id === screenId) || null;
+    return this._normalizeScreenSource(s);
   }
 
   async init() {
     this.displays = await listWindowsDisplays();
+    this.windows = await listWindows(this.displays);
     await this.refreshAudioDevices();
     const gpus = await detectGpus();
     await this.detectEncoders();
@@ -108,6 +210,180 @@ class StreamManager {
   async refreshDisplays() {
     this.displays = await listWindowsDisplays();
     return this.displays;
+  }
+
+  async refreshWindows() {
+    this.windows = await listWindows(this.displays);
+    return this.windows;
+  }
+
+  async resolveWindowForScreen(screenId, { restoreIfMinimized = false, moveToScreenDisplay = false } = {}) {
+    const screen = this._getScreenConfig(screenId);
+    if (!screen || screen.sourceType !== 'window') {
+      this.windowBounds.delete(screenId);
+      return null;
+    }
+
+    await this.refreshWindows();
+    let win = matchWindowTarget(this.windows, screen);
+    if (win && moveToScreenDisplay) {
+      const targetIdx = Number(screen.displayIndex) || 0;
+      const targetDisp = this.displays[targetIdx] || this.displays[0];
+      if (targetDisp) {
+        const wantMax = !targetDisp.primary;
+        await moveWindowToDisplay(win.hwnd, targetDisp, { maximize: wantMax });
+        await new Promise((r) => setTimeout(r, 220));
+        await this.refreshWindows();
+        win = matchWindowTarget(this.windows, screen) || win;
+      }
+    } else if (win && win.minimized && restoreIfMinimized) {
+      await restoreWindow(win.hwnd);
+      await new Promise((r) => setTimeout(r, 250));
+      await this.refreshWindows();
+      win = matchWindowTarget(this.windows, screen) || win;
+    }
+    if (!win) {
+      this.windowBounds.delete(screenId);
+      return null;
+    }
+
+    screen.windowHwnd = normalizeHwnd(win.hwnd);
+    screen.windowTitle = win.title || screen.windowTitle;
+    screen.windowProcess = win.processName || screen.windowProcess;
+
+    const region = computeWindowCaptureRegion(win, this.displays);
+    if (region) {
+      region.updatedAt = Date.now();
+      this.windowBounds.set(screenId, region);
+    }
+    return region;
+  }
+
+  async sendWindowToScreen(screenId, hwndHex) {
+    if (!hwndHex) return { ok: false, error: 'กรุณาเลือกหน้าต่างโปรแกรม' };
+    const screen = this._getScreenConfig(screenId);
+    if (!screen) return { ok: false, error: `Screen not found: ${screenId}` };
+    if (!this.displays.length) await this.refreshDisplays();
+    const targetIdx = Number(screen.displayIndex) || 0;
+    const targetDisp = this.displays[targetIdx] || this.displays[0];
+    if (!targetDisp) return { ok: false, error: 'ไม่พบจอปลายทาง' };
+
+    const res = await moveWindowToDisplay(hwndHex, targetDisp, { maximize: 'preserve' });
+    if (res.ok) {
+      await new Promise((r) => setTimeout(r, 120));
+      await this.refreshWindows();
+    }
+    return {
+      ...res,
+      screenId,
+      displayIndex: targetDisp.index,
+      displayLabel: targetDisp.label,
+      windows: this.windows,
+    };
+  }
+
+  async returnWindowToPrimary(hwndHex) {
+    if (!hwndHex) return { ok: false, error: 'missing hwnd' };
+    if (!this.displays.length) await this.refreshDisplays();
+    const primary = this.displays.find((d) => d.primary) || this.displays[0];
+    if (!primary) return { ok: false, error: 'ไม่พบจอหลัก' };
+    const res = await moveWindowToDisplay(hwndHex, primary, { maximize: 'preserve' });
+    if (res.ok) {
+      await new Promise((r) => setTimeout(r, 150));
+      await this.refreshWindows();
+    }
+    return res;
+  }
+
+  _ensureWindowTracker() {
+    if (this.windowTrackerTimer || this.stopping) return;
+    this.windowTrackerTimer = setInterval(() => this._pollTrackedWindows(), 2000);
+  }
+
+  _stopWindowTrackerIfIdle() {
+    if (!this.windowTrackerTimer) return;
+    for (const [id, w] of this.workers.entries()) {
+      const s = this._getScreenConfig(id);
+      if (s && s.sourceType === 'window' && w && (w.status === 'running' || w.status === 'starting')) {
+        return;
+      }
+    }
+    clearInterval(this.windowTrackerTimer);
+    this.windowTrackerTimer = null;
+  }
+
+  async _pollTrackedWindows() {
+    if (this.stopping || this.windowTrackerBusy) return;
+
+    const activeWinScreens = [];
+    for (const [id, w] of this.workers.entries()) {
+      const s = this._getScreenConfig(id);
+      if (s && s.sourceType === 'window' && w && w.status === 'running' && w.captureBackend !== 'gdigrab_window') {
+        activeWinScreens.push({ id, screen: s, worker: w });
+      }
+    }
+    if (activeWinScreens.length === 0) {
+      this._stopWindowTrackerIfIdle();
+      return;
+    }
+
+    this.windowTrackerBusy = true;
+    try {
+      const fresh = await listWindows(this.displays);
+      this.windows = fresh;
+
+      for (const { id, screen, worker } of activeWinScreens) {
+        if (this.stopping || worker.manualStop) continue;
+        const win = matchWindowTarget(fresh, screen);
+        if (!win) {
+          this.windowBounds.delete(id);
+          this.stopScreen(id);
+          this.workers.set(id, {
+            id,
+            proc: null,
+            ingestReq: null,
+            status: 'error',
+            encoder: this.getActiveEncoder(),
+            captureBackend: null,
+            effectiveParams: worker.effectiveParams,
+            fallbackStep: 0,
+            startedAt: Date.now(),
+            fps: 0,
+            bitrate: '',
+            lastError: 'หน้าต่างโปรแกรมที่เลือกถูกปิดไปแล้ว — กรุณาเลือกหน้าต่างใหม่หรือสลับเป็นแชร์จอทั้งหมด',
+            restartTimer: null,
+            manualStop: true,
+          });
+          continue;
+        }
+
+        if (win.minimized) continue;
+
+        screen.windowHwnd = normalizeHwnd(win.hwnd);
+        screen.windowTitle = win.title || screen.windowTitle;
+        screen.windowProcess = win.processName || screen.windowProcess;
+
+        const nextRegion = computeWindowCaptureRegion(win, this.displays);
+        if (!nextRegion) continue;
+        const prev = this.windowBounds.get(id);
+        const movedOrResized =
+          !prev ||
+          prev.displayIndex !== nextRegion.displayIndex ||
+          Math.abs(prev.absX - nextRegion.absX) >= 8 ||
+          Math.abs(prev.absY - nextRegion.absY) >= 8 ||
+          Math.abs(prev.width - nextRegion.width) >= 8 ||
+          Math.abs(prev.height - nextRegion.height) >= 8;
+
+        nextRegion.updatedAt = Date.now();
+        this.windowBounds.set(id, nextRegion);
+
+        if (movedOrResized) {
+          this._spawnEncoder(id);
+        }
+      }
+    } finally {
+      this.windowTrackerBusy = false;
+    }
   }
 
   detectNetworkType() {
@@ -227,16 +503,75 @@ class StreamManager {
   }
 
   // ===== Direct Zero-Buffer Pion WebRTC Engine =====
+  getWebRtcHttpPort() {
+    return this.activeWebrtcHttpPort || Number(this.settings.webrtcHttpPort) || 8889;
+  }
+
+  getWebRtcMediaPort() {
+    return this.activeWebrtcMediaPort || Number(this.settings.webrtcMediaPort) || 8189;
+  }
+
+  async _findFreeWebRtcPorts() {
+    const baseHttp = Number(this.settings.webrtcHttpPort) || 8889;
+    const baseMedia = Number(this.settings.webrtcMediaPort) || 8189;
+    for (let offset = 0; offset <= 15; offset++) {
+      const httpPort = baseHttp + offset;
+      const mediaPort = baseMedia + offset;
+      const [httpOk, tcpMediaOk, udpMediaOk] = await Promise.all([
+        isTcpPortFree('127.0.0.1', httpPort),
+        isTcpPortFree('0.0.0.0', mediaPort),
+        isUdpPortFree('0.0.0.0', mediaPort),
+      ]);
+      if (httpOk && tcpMediaOk && udpMediaOk) {
+        return { httpPort, mediaPort, shifted: offset > 0 };
+      }
+    }
+    return { httpPort: baseHttp, mediaPort: baseMedia, shifted: false };
+  }
+
   async startWebRtcEngine() {
     if (this.engineProc) return;
+    if (!fs.existsSync(this.webrtcEnginePath)) {
+      this.engineStatus = 'error';
+      this.engineError = `ไม่พบ ${this.webrtcEnginePath} — กรุณารัน scripts\\build-tools.ps1 (ต้องติดตั้ง Go 1.22+) เพื่อคอมไพล์เครื่องมือลงโฟลเดอร์ bin\\`;
+      console.warn(`[WebRTC Engine] ${this.engineError}`);
+      return;
+    }
     this.engineStatus = 'starting';
     this.engineError = null;
+
+    // Clean up any orphaned webrtc-engine.exe from an abrupt previous exit so port 8889/8189 is always free!
+    let killedOrphan = false;
+    try {
+      execFileSync('taskkill', ['/F', '/IM', 'webrtc-engine.exe'], {
+        timeout: 2500,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killedOrphan = true;
+    } catch {}
+    if (killedOrphan) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+
+    // If Windows kernel holds port 8889/8189 in an unkillable zombie socket, automatically shift to the next free port pair!
+    const ports = await this._findFreeWebRtcPorts();
+    this.activeWebrtcHttpPort = ports.httpPort;
+    this.activeWebrtcMediaPort = ports.mediaPort;
+    if (typeof this.onWebRtcPortsChanged === 'function') {
+      try { this.onWebRtcPortsChanged(ports.httpPort, ports.mediaPort); } catch {}
+    }
+    if (ports.shifted) {
+      console.warn(
+        `[WebRTC Engine] Port ${this.settings.webrtcHttpPort}/${this.settings.webrtcMediaPort} locked by Windows zombie socket — auto-switched to ${ports.httpPort}/${ports.mediaPort}`
+      );
+    }
 
     const proc = spawn(
       this.webrtcEnginePath,
       [
-        '-http-port', String(this.settings.webrtcHttpPort),
-        '-media-port', String(this.settings.webrtcMediaPort),
+        '-http-port', String(ports.httpPort),
+        '-media-port', String(ports.mediaPort),
         '-notify', `http://127.0.0.1:${this.settings.httpPort}`,
       ],
       { cwd: this.binDir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
@@ -250,6 +585,13 @@ class StreamManager {
     };
     proc.stdout.on('data', onLog);
     proc.stderr.on('data', onLog);
+
+    proc.on('error', (err) => {
+      if (this.engineProc === proc) this.engineProc = null;
+      this.engineStatus = 'error';
+      this.engineError = `ไม่สามารถเปิด webrtc-engine.exe ได้: ${err.message}`;
+      console.warn(`[WebRTC Engine] ${this.engineError}`);
+    });
 
     proc.on('exit', (code) => {
       if (this.engineProc === proc) this.engineProc = null;
@@ -371,7 +713,10 @@ class StreamManager {
     const displayInfo = this.displays[displayIdx] || this.displays[0] || {
       x: 0, y: 0, width: 1920, height: 1080,
     };
-    const rectArg = `${displayInfo.x},${displayInfo.y},${displayInfo.width},${displayInfo.height}`;
+    const winRegion = screen.sourceType === 'window' ? this.windowBounds.get(screenId) : null;
+    const rectArg = winRegion
+      ? `${winRegion.absX},${winRegion.absY},${winRegion.width},${winRegion.height}`
+      : `${displayInfo.x},${displayInfo.y},${displayInfo.width},${displayInfo.height}`;
     const useSystemAudio = screenId === 'mirror' && screen.audioMode !== 'display';
     const capArgs = useSystemAudio
       ? ['--device', this.settings.audioDevice || 'default']
@@ -407,7 +752,7 @@ class StreamManager {
 
     const ingReq = http.request({
       hostname: '127.0.0.1',
-      port: this.settings.webrtcHttpPort,
+      port: this.getWebRtcHttpPort(),
       path: `/ingest/audio/${screenId}`,
       method: 'POST',
       headers: { 'Transfer-Encoding': 'chunked' },
@@ -480,6 +825,8 @@ class StreamManager {
       }
     };
 
+    cap.on('error', onExit);
+    ff.on('error', onExit);
     cap.on('exit', onExit);
     ff.on('exit', onExit);
   }
@@ -523,8 +870,9 @@ class StreamManager {
 
   // ===== Effective Quality Resolver (Auto-Adaptive OR Manual Override) =====
   resolveEffectiveParams(screen) {
-    const displayIdx = Number(screen.displayIndex) || 0;
-    const displayInfo = this.displays[displayIdx] || this.displays[0] || {
+    const winRegion = screen.sourceType === 'window' ? this.windowBounds.get(screen.id) : null;
+    const displayIdx = winRegion ? winRegion.displayIndex : (Number(screen.displayIndex) || 0);
+    const displayInfo = (winRegion && winRegion.displayInfo) || this.displays[displayIdx] || this.displays[0] || {
       x: 0, y: 0, width: 1920, height: 1080,
     };
 
@@ -557,12 +905,14 @@ class StreamManager {
         prof.bitrateKbps = Math.min(prof.bitrateKbps, cap);
         if (activeScreensCount >= 2) prof.fps = Math.min(prof.fps, 30);
       }
+      prof.width = Math.max(64, Number(prof.width) & ~1);
+      prof.height = Math.max(64, Number(prof.height) & ~1);
       return { ...prof, isAuto: true };
     }
 
     return {
-      width: Number(screen.width) || 1920,
-      height: Number(screen.height) || 1080,
+      width: Math.max(64, (Number(screen.width) || 1920) & ~1),
+      height: Math.max(64, (Number(screen.height) || 1080) & ~1),
       fps: Number(screen.fps) || 60,
       bitrateKbps: Number(screen.bitrateKbps) || 5000,
       isAuto: false,
@@ -686,7 +1036,7 @@ class StreamManager {
     ];
   }
 
-  _buildFfmpegArgs(screen, params, captureBackend, encoder) {
+  _buildFfmpegArgs(screen, params, captureBackend, encoder, winRegion = null) {
     const { width, height, fps } = params;
     const displayIdx = Number(screen.displayIndex) || 0;
     const displayInfo = this.displays[displayIdx] || this.displays[0] || {
@@ -698,9 +1048,40 @@ class StreamManager {
     const inputArgs = [];
     let vf = '';
 
+    const isWindowMode = screen.sourceType === 'window' && winRegion && captureBackend !== 'test';
+    const winScalePad =
+      `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear:out_color_matrix=bt709:out_range=tv,` +
+      `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=${pixFmt}`;
+
     if (captureBackend === 'test') {
       inputArgs.push('-re', '-f', 'lavfi', '-i', `testsrc2=size=${width}x${height}:rate=${fps}`);
       vf = `scale=${width}:${height}:out_color_matrix=bt709:out_range=tv,format=${pixFmt}`;
+    } else if (isWindowMode && captureBackend === 'gdigrab_window' && winRegion.hwnd) {
+      inputArgs.push(
+        '-f', 'gdigrab',
+        '-framerate', String(fps),
+        '-draw_mouse', '1',
+        '-i', `hwnd=${winRegion.hwnd}`
+      );
+      vf = winScalePad;
+    } else if (isWindowMode && captureBackend === 'gdigrab') {
+      inputArgs.push(
+        '-f', 'gdigrab',
+        '-framerate', String(fps),
+        '-draw_mouse', '1',
+        '-offset_x', String(winRegion.absX),
+        '-offset_y', String(winRegion.absY),
+        '-video_size', `${winRegion.width}x${winRegion.height}`,
+        '-i', 'desktop'
+      );
+      vf = winScalePad;
+    } else if (isWindowMode) {
+      // DXGI Desktop Duplication cropped to the window's live physical bounds (zero black screen on Chrome/Games/Office!)
+      inputArgs.push(
+        '-f', 'lavfi',
+        '-i', `ddagrab=output_idx=${winRegion.displayIndex}:offset_x=${winRegion.relX}:offset_y=${winRegion.relY}:video_size=${winRegion.width}x${winRegion.height}:framerate=${fps}:draw_mouse=1`
+      );
+      vf = `hwdownload,format=bgra,${winScalePad}`;
     } else if (captureBackend === 'gdigrab') {
       inputArgs.push(
         '-f', 'gdigrab',
@@ -819,7 +1200,28 @@ class StreamManager {
     if (!screen) throw new Error(`Unknown screen: ${screenId}`);
 
     const desiredMode = overrideBackend || screen.captureMode || 'auto';
-    if (desiredMode !== 'test' && Number(screen.displayIndex) >= this.displays.length) {
+    if (screen.sourceType === 'window') {
+      if (desiredMode !== 'test' && !screen.windowHwnd && !screen.windowTitle) {
+        this.stopScreen(screenId);
+        this.workers.set(screenId, {
+          id: screenId,
+          proc: null,
+          ingestReq: null,
+          status: 'stopped',
+          encoder: this.getActiveEncoder(),
+          captureBackend: null,
+          effectiveParams: null,
+          fallbackStep: 0,
+          startedAt: Date.now(),
+          fps: 0,
+          bitrate: '',
+          lastError: 'ยังไม่ได้เลือกหน้าต่างโปรแกรม — กรุณาเลือกหน้าต่างในหน้า Admin หรือสลับเป็นแชร์จอทั้งหมด',
+          restartTimer: null,
+          manualStop: true,
+        });
+        return;
+      }
+    } else if (desiredMode !== 'test' && Number(screen.displayIndex) >= this.displays.length) {
       this.stopScreen(screenId);
       this.workers.set(screenId, {
         id: screenId,
@@ -850,21 +1252,63 @@ class StreamManager {
     this._spawnEncoder(screenId, overrideBackend);
   }
 
-  _spawnEncoder(screenId, overrideBackend = null) {
+  async _spawnEncoder(screenId, overrideBackend = null) {
     const screen = this._getScreenConfig(screenId);
     if (!screen) return;
 
     this.stopScreen(screenId);
+    const gen = (this.spawnGenerations.get(screenId) || 0) + 1;
+    this.spawnGenerations.set(screenId, gen);
 
     const encoder = this.getActiveEncoder();
     const desiredMode = overrideBackend || screen.captureMode || 'auto';
+
+    let winRegion = null;
+    if (screen.sourceType === 'window' && desiredMode !== 'test') {
+      const cached = this.windowBounds.get(screenId);
+      const isFresh =
+        cached &&
+        Date.now() - (cached.updatedAt || 0) < 2500 &&
+        (!screen.windowHwnd || normalizeHwnd(cached.hwnd) === normalizeHwnd(screen.windowHwnd));
+      winRegion = isFresh ? cached : await this.resolveWindowForScreen(screenId, { restoreIfMinimized: true });
+      if (this.stopping || this.spawnGenerations.get(screenId) !== gen) return;
+      if (!winRegion) {
+        this.workers.set(screenId, {
+          id: screenId,
+          proc: null,
+          ingestReq: null,
+          status: 'error',
+          encoder,
+          captureBackend: null,
+          effectiveParams: this.resolveEffectiveParams(screen),
+          fallbackStep: 0,
+          startedAt: Date.now(),
+          fps: 0,
+          bitrate: '',
+          lastError: 'ไม่พบหน้าต่างโปรแกรมที่เลือก (อาจถูกปิดไปแล้ว) — กรุณาเลือกหน้าต่างใหม่หรือสลับเป็นแชร์จอทั้งหมด',
+          restartTimer: null,
+          manualStop: true,
+        });
+        return;
+      }
+    } else {
+      this.windowBounds.delete(screenId);
+    }
+
     let captureBackend = desiredMode;
-    if (desiredMode === 'auto') {
-      captureBackend = encoder === 'h264_qsv' ? 'ddagrab_qsv' : 'ddagrab';
+    if (screen.sourceType !== 'window' && captureBackend === 'gdigrab_window') {
+      captureBackend = 'auto';
+    }
+    if (captureBackend === 'auto') {
+      if (screen.sourceType === 'window') {
+        captureBackend = 'ddagrab';
+      } else {
+        captureBackend = encoder === 'h264_qsv' ? 'ddagrab_qsv' : 'ddagrab';
+      }
     }
 
     const params = this.resolveEffectiveParams(screen);
-    const args = this._buildFfmpegArgs(screen, params, captureBackend, encoder);
+    const args = this._buildFfmpegArgs(screen, params, captureBackend, encoder, winRegion);
 
     const worker = {
       id: screenId,
@@ -874,7 +1318,14 @@ class StreamManager {
       encoder,
       captureBackend,
       effectiveParams: params,
-      fallbackStep: overrideBackend === 'gdigrab' ? 2 : overrideBackend === 'ddagrab' ? 1 : 0,
+      fallbackStep:
+        overrideBackend === 'gdigrab_window'
+          ? 3
+          : overrideBackend === 'gdigrab'
+          ? 2
+          : overrideBackend === 'ddagrab'
+          ? 1
+          : 0,
       startedAt: Date.now(),
       fps: 0,
       bitrate: '',
@@ -883,16 +1334,24 @@ class StreamManager {
       manualStop: false,
     };
     this.workers.set(screenId, worker);
+    if (screen.sourceType === 'window') {
+      this._ensureWindowTracker();
+    }
 
     const proc = spawn(this.ffmpegPath, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
     worker.proc = proc;
+    proc.on('error', (err) => {
+      if (worker.proc === proc) worker.proc = null;
+      worker.status = 'error';
+      worker.lastError = `ไม่พบหรือเปิด FFmpeg ไม่ได้ (${this.ffmpegPath}): ${err.message}`;
+    });
 
     const ingReq = http.request({
       hostname: '127.0.0.1',
-      port: this.settings.webrtcHttpPort,
+      port: this.getWebRtcHttpPort(),
       path: `/ingest/video/${screenId}`,
       method: 'POST',
       headers: { 'Transfer-Encoding': 'chunked' },
@@ -903,7 +1362,7 @@ class StreamManager {
 
     proc.stdout.pipe(ingReq);
 
-    // Start isolated per-screen audio capture for apps running on THIS monitor!
+    // Start isolated per-screen audio capture for apps running on THIS monitor or window!
     if (this.settings.audioEnabled !== false) {
       this.startScreenAudio(screenId);
     }
@@ -954,6 +1413,10 @@ class StreamManager {
           this._spawnEncoder(screenId, 'gdigrab');
           return;
         }
+        if (screen.sourceType === 'window' && worker.fallbackStep === 2 && captureBackend === 'gdigrab') {
+          this._spawnEncoder(screenId, 'gdigrab_window');
+          return;
+        }
       }
 
       worker.status = 'error';
@@ -971,6 +1434,7 @@ class StreamManager {
   }
 
   stopScreen(screenId) {
+    this.spawnGenerations.set(screenId, (this.spawnGenerations.get(screenId) || 0) + 1);
     clearTimeout(this.idleTimers.get(screenId));
     this.idleTimers.delete(screenId);
     this.stopScreenAudio(screenId);
@@ -983,6 +1447,7 @@ class StreamManager {
     worker.status = 'stopped';
     worker.fps = 0;
     worker.bitrate = '';
+    this._stopWindowTrackerIfIdle();
   }
 
   async startEnabledScreens(runtimeMode = 'extend') {
@@ -1067,9 +1532,11 @@ class StreamManager {
     }
 
     const screens = this.settings.screens.map((s) => {
+      this._normalizeScreenSource(s);
       const w = this.workers.get(s.id);
       const eff = (w && w.effectiveParams) || this.resolveEffectiveParams(s);
       const aEntry = this.screenAudio.get(s.id);
+      const winRegion = s.sourceType === 'window' ? this.windowBounds.get(s.id) : null;
       const audioApps = aEntry ? (aEntry.audioApps || []) : [];
       const audioPeak = aEntry ? (aEntry.audioPeak || 0) : 0;
       const sharedSet = new Set();
@@ -1085,6 +1552,9 @@ class StreamManager {
       }
       return {
         ...s,
+        windowBounds: winRegion
+          ? { x: winRegion.absX, y: winRegion.absY, width: winRegion.width, height: winRegion.height, displayIndex: winRegion.displayIndex }
+          : null,
         effectiveWidth: eff.width,
         effectiveHeight: eff.height,
         effectiveFps: eff.fps,
@@ -1109,9 +1579,13 @@ class StreamManager {
     const dw = this.workers.get('mirror');
     const deff = (dw && dw.effectiveParams) || this.resolveEffectiveParams(dupCfg);
     const dAudio = this.screenAudio.get('mirror');
+    const dWinRegion = dupCfg.sourceType === 'window' ? this.windowBounds.get('mirror') : null;
     const duplicate = {
       ...dupCfg,
       id: 'mirror',
+      windowBounds: dWinRegion
+        ? { x: dWinRegion.absX, y: dWinRegion.absY, width: dWinRegion.width, height: dWinRegion.height, displayIndex: dWinRegion.displayIndex }
+        : null,
       effectiveWidth: deff.width,
       effectiveHeight: deff.height,
       effectiveFps: deff.fps,
@@ -1135,6 +1609,8 @@ class StreamManager {
         engine: 'Direct Zero-Buffer Pion WebRTC (playout-delay=0)',
         status: this.engineStatus,
         error: this.engineError,
+        httpPort: this.getWebRtcHttpPort(),
+        mediaPort: this.getWebRtcMediaPort(),
       },
       hardware: this.hardware,
       autoQuality: this.settings.autoQuality !== false,
@@ -1156,6 +1632,8 @@ class StreamManager {
       },
       h264Profile: this.settings.h264Profile,
       displays: this.displays,
+      windows: this.windows,
+      standby: this.getStandbyConfig(),
       duplicate,
       screens,
     };
@@ -1163,6 +1641,8 @@ class StreamManager {
 
   stopAll() {
     this.stopping = true;
+    clearInterval(this.windowTrackerTimer);
+    this.windowTrackerTimer = null;
     this.stopAudioStream();
     this.restoreHostSpeakerSync();
     for (const id of this.workers.keys()) {

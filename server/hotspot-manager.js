@@ -14,7 +14,8 @@ class HotspotManager {
     this.status = 'stopped'; // 'stopped' | 'starting' | 'running' | 'error'
     this.ssid = (settings.hotspot && settings.hotspot.ssid) || 'LAN-Extend-TV';
     this.password = (settings.hotspot && settings.hotspot.password) || '12345678';
-    this.captivePopup = !(settings.hotspot && settings.hotspot.captivePopup === false);
+    // Default FALSE (TV-Safe Silent 204 Mode) so Android TV / Google TV never gets kicked off offline Wi-Fi!
+    this.captivePopup = Boolean(settings.hotspot && settings.hotspot.captivePopup === true);
     this.ip = null;
     this.error = null;
     this.stopping = false;
