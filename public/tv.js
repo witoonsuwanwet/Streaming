@@ -640,7 +640,7 @@
   }
 
   function refreshThumbnails() {
-    if (currentScreen || livePreviewsEnabled) return;
+    if (document.hidden || currentScreen || livePreviewsEnabled) return;
     const ts = Date.now();
     latestScreensData.forEach((s) => {
       const img = document.getElementById(`thumb-${s.id}`);
@@ -671,7 +671,7 @@
   function startThumbLoop() {
     clearInterval(thumbRefreshTimer);
     refreshThumbnails();
-    thumbRefreshTimer = setInterval(refreshThumbnails, 1400);
+    thumbRefreshTimer = setInterval(refreshThumbnails, 3000);
   }
 
   function stopThumbLoop() {
@@ -684,8 +684,17 @@
       if (!livePreviewsEnabled) startThumbLoop();
     });
     clearInterval(menuPollTimer);
-    menuPollTimer = setInterval(pollMenuStatus, 2500);
+    menuPollTimer = setInterval(() => {
+      if (!document.hidden) pollMenuStatus();
+    }, 2500);
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !currentScreen) {
+      pollMenuStatus();
+      if (!livePreviewsEnabled) refreshThumbnails();
+    }
+  });
 
   function stopMenuPolling() {
     clearInterval(menuPollTimer);

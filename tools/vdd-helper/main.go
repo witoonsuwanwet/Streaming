@@ -23,6 +23,8 @@ var (
 	user32                        = syscall.NewLazyDLL("user32.dll")
 	gdi32                         = syscall.NewLazyDLL("gdi32.dll")
 	kernel32                      = syscall.NewLazyDLL("kernel32.dll")
+	setupapi                      = syscall.NewLazyDLL("setupapi.dll")
+	cfgmgr32                      = syscall.NewLazyDLL("cfgmgr32.dll")
 	procSetProcessDpiAwarenessCtx = user32.NewProc("SetProcessDpiAwarenessContext")
 	procEnumWindows               = user32.NewProc("EnumWindows")
 	procFindWindowExW             = user32.NewProc("FindWindowExW")
@@ -52,6 +54,24 @@ var (
 	procSetStretchBltMode         = gdi32.NewProc("SetStretchBltMode")
 	procStretchBlt                = gdi32.NewProc("StretchBlt")
 	procWaitNamedPipeW            = kernel32.NewProc("WaitNamedPipeW")
+	procCreateJobObjectW          = kernel32.NewProc("CreateJobObjectW")
+	procSetInformationJobObject   = kernel32.NewProc("SetInformationJobObject")
+	procAssignProcessToJobObject  = kernel32.NewProc("AssignProcessToJobObject")
+	procGetCurrentProcess         = kernel32.NewProc("GetCurrentProcess")
+
+	procSetupDiGetClassDevsW            = setupapi.NewProc("SetupDiGetClassDevsW")
+	procSetupDiCreateDeviceInfoList     = setupapi.NewProc("SetupDiCreateDeviceInfoList")
+	procSetupDiOpenDeviceInfoW          = setupapi.NewProc("SetupDiOpenDeviceInfoW")
+	procSetupDiEnumDeviceInfo           = setupapi.NewProc("SetupDiEnumDeviceInfo")
+	procSetupDiGetDeviceInstanceIdW     = setupapi.NewProc("SetupDiGetDeviceInstanceIdW")
+	procSetupDiGetDeviceRegistryPropW   = setupapi.NewProc("SetupDiGetDeviceRegistryPropertyW")
+	procSetupDiSetClassInstallParamsW   = setupapi.NewProc("SetupDiSetClassInstallParamsW")
+	procSetupDiCallClassInstaller       = setupapi.NewProc("SetupDiCallClassInstaller")
+	procSetupDiDestroyDeviceInfoList    = setupapi.NewProc("SetupDiDestroyDeviceInfoList")
+	procCMGetDevNodeStatus              = cfgmgr32.NewProc("CM_Get_DevNode_Status")
+
+	// Kept open for process lifetime so JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE terminates all child processes on exit/kill
+	processJobHandle uintptr
 )
 
 const (
@@ -67,7 +87,117 @@ const (
 	SDC_APPLY                = 0x00000080
 	PIPE_NAME                = `\\.\pipe\MTTVirtualDisplayPipe`
 	VDD_XML_PATH             = `C:\VirtualDisplayDriver\vdd_settings.xml`
+
+	JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE  = 0x00002000
+	JobObjectExtendedLimitInformation   = 9
+	INVALID_HANDLE_VALUE                = ^uintptr(0)
+	DIGCF_PRESENT                       = 0x00000002
+	SPDRP_DEVICEDESC                    = 0x00000000
+	SPDRP_HARDWAREID                    = 0x00000001
+	SPDRP_MFG                           = 0x0000000B
+	SPDRP_FRIENDLYNAME                  = 0x0000000C
+	DIF_PROPERTYCHANGE                  = 0x00000012
+	DICS_ENABLE                         = 0x00000001
+	DICS_DISABLE                        = 0x00000002
+	DICS_FLAG_GLOBAL                    = 0x00000001
+	CR_SUCCESS                          = 0x00000000
+	DN_STARTED                          = 0x00000008
+	DN_HAS_PROBLEM                      = 0x00000400
+	CM_PROB_DISABLED                    = 22
 )
+
+type jobObjectBasicLimitInfo struct {
+	PerProcessUserTimeLimit int64
+	PerJobUserTimeLimit     int64
+	LimitFlags              uint32
+	MinimumWorkingSetSize   uintptr
+	MaximumWorkingSetSize   uintptr
+	ActiveProcessLimit      uint32
+	Affinity                uintptr
+	PriorityClass           uint32
+	SchedulingClass         uint32
+}
+
+type ioCounters struct {
+	ReadOperationCount  uint64
+	WriteOperationCount uint64
+	OtherOperationCount uint64
+	ReadTransferCount   uint64
+	WriteTransferCount  uint64
+	OtherTransferCount  uint64
+}
+
+type jobObjectExtendedLimitInfo struct {
+	BasicLimitInformation jobObjectBasicLimitInfo
+	IoInfo                ioCounters
+	ProcessMemoryLimit    uintptr
+	JobMemoryLimit        uintptr
+	PeakProcessMemoryUsed uintptr
+	PeakJobMemoryUsed     uintptr
+}
+
+type winGUID struct {
+	Data1 uint32
+	Data2 uint16
+	Data3 uint16
+	Data4 [8]byte
+}
+
+var guidDevClassDisplay = winGUID{
+	Data1: 0x4d36e968,
+	Data2: 0xe325,
+	Data3: 0x11ce,
+	Data4: [8]byte{0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18},
+}
+
+type spDevInfoData struct {
+	CbSize    uint32
+	ClassGuid winGUID
+	DevInst   uint32
+	Reserved  uintptr
+}
+
+type spClassInstallHeader struct {
+	CbSize          uint32
+	InstallFunction uint32
+}
+
+type spPropChangeParams struct {
+	ClassInstallHeader spClassInstallHeader
+	StateChange        uint32
+	Scope              uint32
+	HwProfile          uint32
+}
+
+// setupProcessJobObject binds this helper process to a Windows Job Object with
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so that if vdd-helper is killed or times out,
+// Windows immediately terminates any child processes (pnputil / powershell) too.
+func setupProcessJobObject() bool {
+	hJob, _, _ := procCreateJobObjectW.Call(0, 0)
+	if hJob == 0 {
+		return false
+	}
+	var info jobObjectExtendedLimitInfo
+	info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	ok, _, _ := procSetInformationJobObject.Call(
+		hJob,
+		JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		unsafe.Sizeof(info),
+	)
+	if ok == 0 {
+		_ = syscall.CloseHandle(syscall.Handle(hJob))
+		return false
+	}
+	curProc, _, _ := procGetCurrentProcess.Call()
+	assigned, _, _ := procAssignProcessToJobObject.Call(hJob, curProc)
+	if assigned == 0 {
+		_ = syscall.CloseHandle(syscall.Handle(hJob))
+		return false
+	}
+	processJobHandle = hJob
+	return true
+}
 
 func getActiveMonitorCount() int {
 	n, _, _ := procGetSystemMetrics.Call(SM_CMONITORS)
@@ -608,28 +738,195 @@ func captureWindowToJpeg(hwnd uintptr, dw, dh int, outPath string) error {
 }
 
 type VddDeviceInfo struct {
-	Found      bool   `json:"deviceFound"`
-	InstanceID string `json:"instanceId"`
-	Status     string `json:"deviceStatus"`
-	Problem    string `json:"problem"`
+	Found       bool   `json:"deviceFound"`
+	InstanceID  string `json:"instanceId"`
+	Status      string `json:"deviceStatus"`
+	Problem     string `json:"problem"`
+	QueryMethod string `json:"queryMethod,omitempty"`
 }
 
-func findVddDevice() VddDeviceInfo {
-	cmd := exec.Command("pnputil.exe", "/enum-devices", "/class", "Display")
+func getDevRegistryPropString(hDevInfo uintptr, devInfo *spDevInfoData, prop uint32) string {
+	var regType uint32
+	var reqSize uint32
+	procSetupDiGetDeviceRegistryPropW.Call(
+		hDevInfo,
+		uintptr(unsafe.Pointer(devInfo)),
+		uintptr(prop),
+		uintptr(unsafe.Pointer(&regType)),
+		0,
+		0,
+		uintptr(unsafe.Pointer(&reqSize)),
+	)
+	if reqSize == 0 || reqSize > 32768 {
+		return ""
+	}
+	buf := make([]uint16, (reqSize+1)/2)
+	ok, _, _ := procSetupDiGetDeviceRegistryPropW.Call(
+		hDevInfo,
+		uintptr(unsafe.Pointer(devInfo)),
+		uintptr(prop),
+		uintptr(unsafe.Pointer(&regType)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)*2),
+		0,
+	)
+	if ok == 0 {
+		return ""
+	}
+	// Handles both REG_SZ and REG_MULTI_SZ (replace embedded NULs with spaces for substring search)
+	var b strings.Builder
+	start := 0
+	for i, v := range buf {
+		if v == 0 {
+			if i > start {
+				if b.Len() > 0 {
+					b.WriteByte(' ')
+				}
+				b.WriteString(syscall.UTF16ToString(buf[start:i]))
+			}
+			start = i + 1
+		}
+	}
+	if start < len(buf) {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(syscall.UTF16ToString(buf[start:]))
+	}
+	return b.String()
+}
+
+func getDevInstanceID(hDevInfo uintptr, devInfo *spDevInfoData) string {
+	var buf [512]uint16
+	var reqSize uint32
+	ok, _, _ := procSetupDiGetDeviceInstanceIdW.Call(
+		hDevInfo,
+		uintptr(unsafe.Pointer(devInfo)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)),
+		uintptr(unsafe.Pointer(&reqSize)),
+	)
+	if ok == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf[:])
+}
+
+func isMttVddText(s string) bool {
+	low := strings.ToLower(s)
+	return strings.Contains(low, "virtual display driver") ||
+		strings.Contains(low, "mikethetech") ||
+		strings.Contains(low, "mttvdd")
+}
+
+func queryDevNodeStatus(devInst uint32) (status string, problem string) {
+	var devStatus uint32
+	var probNum uint32
+	cr, _, _ := procCMGetDevNodeStatus.Call(
+		uintptr(unsafe.Pointer(&devStatus)),
+		uintptr(unsafe.Pointer(&probNum)),
+		uintptr(devInst),
+		0,
+	)
+	if cr != CR_SUCCESS {
+		return "Disconnected", ""
+	}
+	if (devStatus & DN_HAS_PROBLEM) != 0 {
+		if probNum == CM_PROB_DISABLED {
+			return "Disabled", ""
+		}
+		return "Problem", fmt.Sprintf("%d (0x%X)", probNum, probNum)
+	}
+	if (devStatus & DN_STARTED) != 0 {
+		return "Started", ""
+	}
+	return "Stopped", ""
+}
+
+func findVddDeviceSetupAPI() (VddDeviceInfo, bool) {
+	if err := setupapi.Load(); err != nil {
+		return VddDeviceInfo{}, false
+	}
+	if err := cfgmgr32.Load(); err != nil {
+		return VddDeviceInfo{}, false
+	}
+
+	// First scan present Display devices (includes Enabled, Disabled, and Problem devices; skips stale ghosts)
+	for _, flags := range []uintptr{DIGCF_PRESENT, 0} {
+		hDevInfo, _, _ := procSetupDiGetClassDevsW.Call(
+			uintptr(unsafe.Pointer(&guidDevClassDisplay)),
+			0,
+			0,
+			flags,
+		)
+		if hDevInfo == 0 || hDevInfo == INVALID_HANDLE_VALUE {
+			return VddDeviceInfo{}, false
+		}
+
+		var fallbackMatch VddDeviceInfo
+		for idx := uint32(0); idx < 512; idx++ {
+			var devInfo spDevInfoData
+			devInfo.CbSize = uint32(unsafe.Sizeof(devInfo))
+			ok, _, _ := procSetupDiEnumDeviceInfo.Call(
+				hDevInfo,
+				uintptr(idx),
+				uintptr(unsafe.Pointer(&devInfo)),
+			)
+			if ok == 0 {
+				break
+			}
+
+			instID := getDevInstanceID(hDevInfo, &devInfo)
+			desc := getDevRegistryPropString(hDevInfo, &devInfo, SPDRP_DEVICEDESC)
+			friendly := getDevRegistryPropString(hDevInfo, &devInfo, SPDRP_FRIENDLYNAME)
+			mfg := getDevRegistryPropString(hDevInfo, &devInfo, SPDRP_MFG)
+			hwIDs := getDevRegistryPropString(hDevInfo, &devInfo, SPDRP_HARDWAREID)
+
+			combined := instID + " " + desc + " " + friendly + " " + mfg + " " + hwIDs
+			if !isMttVddText(combined) || instID == "" {
+				continue
+			}
+
+			st, prob := queryDevNodeStatus(devInfo.DevInst)
+			info := VddDeviceInfo{
+				Found:       true,
+				InstanceID:  instID,
+				Status:      st,
+				Problem:     prob,
+				QueryMethod: "setupapi",
+			}
+			if st != "Disconnected" {
+				procSetupDiDestroyDeviceInfoList.Call(hDevInfo)
+				return info, true
+			}
+			if !fallbackMatch.Found {
+				fallbackMatch = info
+			}
+		}
+		procSetupDiDestroyDeviceInfoList.Call(hDevInfo)
+		if fallbackMatch.Found {
+			return fallbackMatch, true
+		}
+	}
+
+	return VddDeviceInfo{QueryMethod: "setupapi"}, true
+}
+
+func findVddDevicePnpUtil() VddDeviceInfo {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "pnputil.exe", "/enum-devices", "/class", "Display")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.Output()
 	if err != nil {
-		return VddDeviceInfo{}
+		return VddDeviceInfo{QueryMethod: "pnputil"}
 	}
 	blocks := strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n\n")
 	for _, blk := range blocks {
-		low := strings.ToLower(blk)
-		if !strings.Contains(low, "virtual display driver") &&
-			!strings.Contains(low, "mikethetech") &&
-			!strings.Contains(low, "mttvdd") {
+		if !isMttVddText(blk) {
 			continue
 		}
-		info := VddDeviceInfo{Found: true}
+		info := VddDeviceInfo{Found: true, QueryMethod: "pnputil"}
 		for _, line := range strings.Split(blk, "\n") {
 			parts := strings.SplitN(line, ":", 2)
 			if len(parts) != 2 {
@@ -650,11 +947,92 @@ func findVddDevice() VddDeviceInfo {
 			return info
 		}
 	}
-	return VddDeviceInfo{}
+	return VddDeviceInfo{QueryMethod: "pnputil"}
+}
+
+func findVddDevice() VddDeviceInfo {
+	if info, ok := findVddDeviceSetupAPI(); ok {
+		return info
+	}
+	return findVddDevicePnpUtil()
+}
+
+func setDeviceEnabledSetupAPI(instanceID string, enable bool) error {
+	if err := setupapi.Load(); err != nil {
+		return err
+	}
+	pInst, err := syscall.UTF16PtrFromString(instanceID)
+	if err != nil {
+		return err
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		hDevInfo, _, callErr := procSetupDiCreateDeviceInfoList.Call(0, 0)
+		if hDevInfo == 0 || hDevInfo == INVALID_HANDLE_VALUE {
+			done <- fmt.Errorf("SetupDiCreateDeviceInfoList failed: %v", callErr)
+			return
+		}
+		defer procSetupDiDestroyDeviceInfoList.Call(hDevInfo)
+
+		var devInfo spDevInfoData
+		devInfo.CbSize = uint32(unsafe.Sizeof(devInfo))
+		ok, _, callErr := procSetupDiOpenDeviceInfoW.Call(
+			hDevInfo,
+			uintptr(unsafe.Pointer(pInst)),
+			0,
+			0,
+			uintptr(unsafe.Pointer(&devInfo)),
+		)
+		if ok == 0 {
+			done <- fmt.Errorf("SetupDiOpenDeviceInfoW failed: %v", callErr)
+			return
+		}
+
+		stateChange := uint32(DICS_DISABLE)
+		if enable {
+			stateChange = DICS_ENABLE
+		}
+		var params spPropChangeParams
+		params.ClassInstallHeader.CbSize = uint32(unsafe.Sizeof(params.ClassInstallHeader))
+		params.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE
+		params.StateChange = stateChange
+		params.Scope = DICS_FLAG_GLOBAL
+		params.HwProfile = 0
+
+		ok, _, callErr = procSetupDiSetClassInstallParamsW.Call(
+			hDevInfo,
+			uintptr(unsafe.Pointer(&devInfo)),
+			uintptr(unsafe.Pointer(&params)),
+			unsafe.Sizeof(params),
+		)
+		if ok == 0 {
+			done <- fmt.Errorf("SetupDiSetClassInstallParamsW failed: %v", callErr)
+			return
+		}
+
+		ok, _, callErr = procSetupDiCallClassInstaller.Call(
+			DIF_PROPERTYCHANGE,
+			hDevInfo,
+			uintptr(unsafe.Pointer(&devInfo)),
+		)
+		if ok == 0 {
+			done <- fmt.Errorf("SetupDiCallClassInstaller failed: %v", callErr)
+			return
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(15 * time.Second):
+		return fmt.Errorf("SetupDiCallClassInstaller timed out after 15s")
+	}
 }
 
 func runPnpUtil(args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "pnputil.exe", args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -663,13 +1041,34 @@ func runPnpUtil(args ...string) (string, error) {
 }
 
 func runPsPnpAction(verb string, instanceId string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	psCmd := fmt.Sprintf("%s-PnpDevice -InstanceId '%s' -Confirm:$false -ErrorAction Stop", verb, strings.ReplaceAll(instanceId, "'", "''"))
 	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psCmd)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
+}
+
+// setVddDeviceEnabled prefers direct Win32 SetupAPI (zero child processes, <200ms)
+// and falls back to pnputil.exe (inside the process Job Object) only if SetupAPI fails.
+func setVddDeviceEnabled(instanceID string, enable bool) (method string, detail string, err error) {
+	if apiErr := setDeviceEnabledSetupAPI(instanceID, enable); apiErr == nil {
+		return "setupapi", "", nil
+	} else {
+		flag := "/disable-device"
+		if enable {
+			flag = "/enable-device"
+		}
+		pnpOut, pnpErr := runPnpUtil(flag, instanceID)
+		if pnpErr == nil {
+			return "pnputil", pnpOut, nil
+		}
+		if pnpOut == "" {
+			pnpOut = apiErr.Error()
+		}
+		return "pnputil", pnpOut, pnpErr
+	}
 }
 
 const defaultVddXmlTemplate = `<?xml version="1.0" encoding="UTF-8"?>
@@ -740,6 +1139,7 @@ func writeXmlCount(count int) error {
 }
 
 func main() {
+	setupProcessJobObject()
 	dpiCtx := ^uintptr(3) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
 	procSetProcessDpiAwarenessCtx.Call(dpiCtx)
 
@@ -761,6 +1161,7 @@ func main() {
 			"instanceId":      dev.InstanceID,
 			"deviceStatus":    dev.Status,
 			"problem":         dev.Problem,
+			"queryMethod":     dev.QueryMethod,
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(out)
 
@@ -794,7 +1195,7 @@ func main() {
 
 		// Cleanly disable device for 0 virtual displays (NEVER send count=0 to MttVDD — causes Code 43!)
 		if n == 0 {
-			pnpOut, pnpErr := runPnpUtil("/disable-device", dev.InstanceID)
+			method, pnpOut, pnpErr := setVddDeviceEnabled(dev.InstanceID, false)
 			after := findVddDevice()
 			ok := pnpErr == nil || strings.EqualFold(after.Status, "Disabled")
 			out := map[string]any{
@@ -803,9 +1204,10 @@ func main() {
 				"rescued":      rescued.Rescued,
 				"windows":      rescued.Windows,
 				"deviceStatus": after.Status,
+				"method":       method,
 			}
 			if !ok {
-				out["error"] = fmt.Sprintf("pnputil disable failed (run start.bat as Administrator): %s", pnpOut)
+				out["error"] = fmt.Sprintf("VDD disable failed (run start.bat as Administrator): %s", pnpOut)
 			}
 			_ = json.NewEncoder(os.Stdout).Encode(out)
 			if !ok {
@@ -822,15 +1224,16 @@ func main() {
 		}
 
 		if !strings.EqualFold(dev.Status, "Disabled") {
-			_, _ = runPnpUtil("/disable-device", dev.InstanceID)
-			time.Sleep(800 * time.Millisecond)
+			_, _, _ = setVddDeviceEnabled(dev.InstanceID, false)
+			time.Sleep(700 * time.Millisecond)
 		}
-		pnpOut, pnpErr := runPnpUtil("/enable-device", dev.InstanceID)
+		method, pnpOut, pnpErr := setVddDeviceEnabled(dev.InstanceID, true)
 		mid := findVddDevice()
 		if pnpErr != nil || !strings.EqualFold(mid.Status, "Started") {
-			// Fallback to PowerShell Enable-PnpDevice if pnputil timed out or failed
+			// Fallback to PowerShell Enable-PnpDevice if SetupAPI & pnputil timed out or failed
 			psOut, psErr := runPsPnpAction("Enable", dev.InstanceID)
 			if psErr == nil {
+				method = "powershell"
 				pnpErr = nil
 				pnpOut = psOut
 			} else if pnpOut == "" {
@@ -864,6 +1267,7 @@ func main() {
 			"windows":        rescued.Windows,
 			"deviceStatus":   after.Status,
 			"problem":        after.Problem,
+			"method":         method,
 		}
 		if !ok {
 			out["error"] = fmt.Sprintf("VDD status=%s %s (%s)", after.Status, after.Problem, pnpOut)

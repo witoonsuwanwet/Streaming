@@ -163,7 +163,7 @@ async function main() {
   inputBridge.start();
 
   if (!cachedVddStatus.deviceFound) {
-    cachedVddStatus = await vdd.getStatus();
+    cachedVddStatus = await vdd.getStatus({ force: true });
   }
 
   if (runtimeMode === 'duplicate') {
@@ -635,7 +635,7 @@ async function main() {
       return;
     }
 
-    // Instant lightweight JPEG thumbnail (/api/thumb/tv1 or /api/thumb/mirror) — ~14 KB, cached 1s in RAM!
+    // Instant lightweight JPEG thumbnail (/api/thumb/tv1 or /api/thumb/mirror) — ~14 KB, cached 3s in RAM!
     const thumbMatch = pathname.match(/^\/api\/thumb\/(tv\d+|mirror)$/);
     if (thumbMatch && req.method === 'GET') {
       const targetId = thumbMatch[1];
@@ -668,7 +668,7 @@ async function main() {
         res.end();
         return;
       }
-      const buf = await vdd.captureThumbnailBuffer(disp, 1000);
+      const buf = await vdd.captureThumbnailBuffer(disp, 3000);
       if (!buf) {
         res.writeHead(503);
         res.end();
@@ -782,7 +782,7 @@ async function main() {
     if (pathname === '/api/windows/thumb' && req.method === 'GET') {
       const hwnd = parsedUrl.searchParams.get('hwnd') || '';
       const fresh = parsedUrl.searchParams.get('fresh') === '1';
-      const buf = await vdd.captureWindowThumbnailBuffer(hwnd, fresh ? 0 : 2500);
+      const buf = await vdd.captureWindowThumbnailBuffer(hwnd, fresh ? 0 : 3000);
       if (!buf) {
         res.writeHead(204, { 'Cache-Control': 'no-store' });
         res.end();
@@ -1007,6 +1007,7 @@ async function main() {
         }
         if (typeof body.networkMode === 'string') {
           settings.networkMode = body.networkMode;
+          manager.syncPlayoutDelay();
         }
         if (typeof body.remoteInputEnabled === 'boolean') {
           inputBridge.enabled = body.remoteInputEnabled;

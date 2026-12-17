@@ -93,30 +93,95 @@ class StreamManager {
     this.runtimeMode = 'extend';    // 'extend' (Extend + Duplicate) or 'duplicate' (Duplicate only, 0 VDD)
     this.tunnelActive = false;      // When Cloudflare Tunnel is active, optimize GOP=1s & internet-safe bitrate
     this.hotspotActive = false;     // When PC Offline Wi-Fi Direct SoftAP is active, cap UDP burst rate so SoftAP stays rock-solid
+    this.networkSyncDebounceMs = 3000;
+    this._networkSyncTimer = null;
     this.stopping = false;
+  }
+
+  resolveMaxPlayoutMs() {
+    if (this.tunnelActive) return 300;
+    if (this.hotspotActive) return 150;
+    const netType = this.detectNetworkType();
+    if (netType === 'ethernet') return 60;
+    if (netType === 'hotspot') return 150;
+    return 120; // Wi-Fi / default
+  }
+
+  syncPlayoutDelay() {
+    const maxMs = this.resolveMaxPlayoutMs();
+    if (!this.engineProc || this.engineStatus !== 'running') return maxMs;
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port: this.getWebRtcHttpPort(),
+      path: `/internal/playout-delay?maxMs=${maxMs}`,
+      method: 'POST',
+    });
+    req.on('error', () => {});
+    req.end();
+    return maxMs;
+  }
+
+  _computeEncodeSignature(screen, params, encoder) {
+    const kfSec = (this.tunnelActive || this.hotspotActive) ? 1.0 : 2.0;
+    const gop = Math.max(24, Math.round(params.fps * kfSec));
+    const profile = this.settings.h264Profile === 'main' ? 'main' : 'baseline';
+    return JSON.stringify({
+      encoder,
+      width: params.width,
+      height: params.height,
+      fps: params.fps,
+      bitrateKbps: params.bitrateKbps,
+      kfSec,
+      gop,
+      profile,
+      displayIndex: Number(screen.displayIndex) || 0,
+      sourceType: screen.sourceType || 'display',
+      captureMode: screen.captureMode || 'auto',
+    });
+  }
+
+  _reconcileRunningEncoders() {
+    if (this.stopping) return [];
+    const restarted = [];
+    for (const [id, w] of this.workers.entries()) {
+      if (!w || (w.status !== 'running' && w.status !== 'starting')) continue;
+      const screen = this._getScreenConfig(id);
+      if (!screen) continue;
+      const nextParams = this.resolveEffectiveParams(screen);
+      const nextEncoder = this.getActiveEncoder();
+      const nextSig = this._computeEncodeSignature(screen, nextParams, nextEncoder);
+      if (w.encodeSignature && w.encodeSignature === nextSig) {
+        continue;
+      }
+      restarted.push(id);
+      this._spawnEncoder(id);
+    }
+    return restarted;
+  }
+
+  _scheduleNetworkEncoderSync() {
+    clearTimeout(this._networkSyncTimer);
+    this._networkSyncTimer = setTimeout(() => {
+      this._networkSyncTimer = null;
+      this._reconcileRunningEncoders();
+    }, this.networkSyncDebounceMs);
   }
 
   setTunnelActive(active) {
     const next = Boolean(active);
     if (this.tunnelActive === next) return;
     this.tunnelActive = next;
-    // Live-apply tunnel-optimized GOP & bitrate to currently running streams
-    for (const [id, w] of this.workers.entries()) {
-      if (w && (w.status === 'running' || w.status === 'starting')) {
-        this._spawnEncoder(id);
-      }
-    }
+    this.syncPlayoutDelay();
+    // Debounce 3s & only respawn encoders if effective bitrate/fps/GOP actually changed
+    this._scheduleNetworkEncoderSync();
   }
 
   setHotspotActive(active) {
     const next = Boolean(active);
     if (this.hotspotActive === next) return;
     this.hotspotActive = next;
-    for (const [id, w] of this.workers.entries()) {
-      if (w && (w.status === 'running' || w.status === 'starting')) {
-        this._spawnEncoder(id);
-      }
-    }
+    this.syncPlayoutDelay();
+    this._scheduleNetworkEncoderSync();
   }
 
   getDuplicateConfig() {
@@ -567,11 +632,13 @@ class StreamManager {
       );
     }
 
+    const maxPlayoutMs = this.resolveMaxPlayoutMs();
     const proc = spawn(
       this.webrtcEnginePath,
       [
         '-http-port', String(ports.httpPort),
         '-media-port', String(ports.mediaPort),
+        '-max-playout-ms', String(maxPlayoutMs),
         '-notify', `http://127.0.0.1:${this.settings.httpPort}`,
       ],
       { cwd: this.binDir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
@@ -701,14 +768,9 @@ class StreamManager {
   }
 
   // ===== Per-Screen Isolated Audio Capture (Windows 11 Process Loopback by Monitor Rect) =====
-  startScreenAudio(screenId) {
-    this.stopScreenAudio(screenId);
-    if (this.settings.audioEnabled === false || !fs.existsSync(this.audioCapturePath)) {
-      return;
-    }
+  _resolveScreenAudioTarget(screenId) {
     const screen = this._getScreenConfig(screenId);
-    if (!screen) return;
-
+    if (!screen) return null;
     const displayIdx = Number(screen.displayIndex) || 0;
     const displayInfo = this.displays[displayIdx] || this.displays[0] || {
       x: 0, y: 0, width: 1920, height: 1080,
@@ -718,9 +780,42 @@ class StreamManager {
       ? `${winRegion.absX},${winRegion.absY},${winRegion.width},${winRegion.height}`
       : `${displayInfo.x},${displayInfo.y},${displayInfo.width},${displayInfo.height}`;
     const useSystemAudio = screenId === 'mirror' && screen.audioMode !== 'display';
+    const deviceArg = this.settings.audioDevice || 'default';
     const capArgs = useSystemAudio
-      ? ['--device', this.settings.audioDevice || 'default']
+      ? ['--device', deviceArg]
       : ['--rect', rectArg];
+    const targetKey = useSystemAudio ? `device:${deviceArg}` : `rect:${rectArg}`;
+    return { rectArg, capArgs, targetKey };
+  }
+
+  ensureScreenAudio(screenId) {
+    if (this.settings.audioEnabled === false || !fs.existsSync(this.audioCapturePath)) {
+      return;
+    }
+    const target = this._resolveScreenAudioTarget(screenId);
+    if (!target) return;
+    const existing = this.screenAudio.get(screenId);
+    if (
+      existing &&
+      !existing.manualStop &&
+      existing.targetKey === target.targetKey &&
+      existing.cap && existing.cap.exitCode === null && !existing.cap.killed &&
+      existing.ff && existing.ff.exitCode === null && !existing.ff.killed
+    ) {
+      // Keep running audio capture/encoder uninterrupted during video encoder respawns!
+      return;
+    }
+    this.startScreenAudio(screenId);
+  }
+
+  startScreenAudio(screenId) {
+    this.stopScreenAudio(screenId);
+    if (this.settings.audioEnabled === false || !fs.existsSync(this.audioCapturePath)) {
+      return;
+    }
+    const target = this._resolveScreenAudioTarget(screenId);
+    if (!target) return;
+    const { rectArg, capArgs, targetKey } = target;
 
     const cap = spawn(this.audioCapturePath, capArgs, {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -763,6 +858,7 @@ class StreamManager {
     const entry = {
       screenId,
       rect: rectArg,
+      targetKey,
       cap,
       ff,
       ingReq,
@@ -815,10 +911,10 @@ class StreamManager {
 
       if (entry.manualStop || this.stopping || this.settings.audioEnabled === false) return;
       const w = this.workers.get(screenId);
-      if (w && (w.status === 'running' || w.status === 'starting')) {
+      if (w && (w.status === 'running' || w.status === 'starting' || w.status === 'restarting')) {
         entry.restartTimer = setTimeout(() => {
           const wNow = this.workers.get(screenId);
-          if (!this.stopping && this.settings.audioEnabled !== false && wNow && (wNow.status === 'running' || wNow.status === 'starting')) {
+          if (!this.stopping && this.settings.audioEnabled !== false && wNow && (wNow.status === 'running' || wNow.status === 'starting' || wNow.status === 'restarting')) {
             this.startScreenAudio(screenId);
           }
         }, 2000);
@@ -1256,7 +1352,8 @@ class StreamManager {
     const screen = this._getScreenConfig(screenId);
     if (!screen) return;
 
-    this.stopScreen(screenId);
+    // Keep audio running seamlessly when video encoder respawns!
+    this.stopScreen(screenId, { keepAudio: true });
     const gen = (this.spawnGenerations.get(screenId) || 0) + 1;
     this.spawnGenerations.set(screenId, gen);
 
@@ -1273,6 +1370,7 @@ class StreamManager {
       winRegion = isFresh ? cached : await this.resolveWindowForScreen(screenId, { restoreIfMinimized: true });
       if (this.stopping || this.spawnGenerations.get(screenId) !== gen) return;
       if (!winRegion) {
+        this.stopScreenAudio(screenId);
         this.workers.set(screenId, {
           id: screenId,
           proc: null,
@@ -1308,6 +1406,7 @@ class StreamManager {
     }
 
     const params = this.resolveEffectiveParams(screen);
+    const encodeSignature = this._computeEncodeSignature(screen, params, encoder);
     const args = this._buildFfmpegArgs(screen, params, captureBackend, encoder, winRegion);
 
     const worker = {
@@ -1318,6 +1417,7 @@ class StreamManager {
       encoder,
       captureBackend,
       effectiveParams: params,
+      encodeSignature,
       fallbackStep:
         overrideBackend === 'gdigrab_window'
           ? 3
@@ -1352,7 +1452,7 @@ class StreamManager {
     const ingReq = http.request({
       hostname: '127.0.0.1',
       port: this.getWebRtcHttpPort(),
-      path: `/ingest/video/${screenId}`,
+      path: `/ingest/video/${screenId}?fps=${encodeURIComponent(params.fps || 60)}`,
       method: 'POST',
       headers: { 'Transfer-Encoding': 'chunked' },
     });
@@ -1362,9 +1462,9 @@ class StreamManager {
 
     proc.stdout.pipe(ingReq);
 
-    // Start isolated per-screen audio capture for apps running on THIS monitor or window!
+    // Ensure isolated per-screen audio is running without killing/restarting an already-healthy audio stream!
     if (this.settings.audioEnabled !== false) {
-      this.startScreenAudio(screenId);
+      this.ensureScreenAudio(screenId);
     }
 
     let stderrTail = '';
@@ -1433,21 +1533,25 @@ class StreamManager {
     });
   }
 
-  stopScreen(screenId) {
+  stopScreen(screenId, { keepAudio = false } = {}) {
     this.spawnGenerations.set(screenId, (this.spawnGenerations.get(screenId) || 0) + 1);
     clearTimeout(this.idleTimers.get(screenId));
     this.idleTimers.delete(screenId);
-    this.stopScreenAudio(screenId);
+    if (!keepAudio) {
+      this.stopScreenAudio(screenId);
+    }
     const worker = this.workers.get(screenId);
     if (!worker) return;
     worker.manualStop = true;
     clearTimeout(worker.restartTimer);
     if (worker.ingestReq) { try { worker.ingestReq.destroy(); } catch {} worker.ingestReq = null; }
     if (worker.proc) { try { worker.proc.kill('SIGKILL'); } catch {} worker.proc = null; }
-    worker.status = 'stopped';
+    worker.status = keepAudio ? 'restarting' : 'stopped';
     worker.fps = 0;
     worker.bitrate = '';
-    this._stopWindowTrackerIfIdle();
+    if (!keepAudio) {
+      this._stopWindowTrackerIfIdle();
+    }
   }
 
   async startEnabledScreens(runtimeMode = 'extend') {
@@ -1603,14 +1707,16 @@ class StreamManager {
       audioPeak: dAudio ? (dAudio.audioPeak || 0) : 0,
     };
 
+    const maxPlayoutMs = this.resolveMaxPlayoutMs();
     return {
       runtimeMode: this.runtimeMode,
       mediamtx: {
-        engine: 'Direct Zero-Buffer Pion WebRTC (playout-delay=0)',
+        engine: `Direct Zero-Buffer Pion WebRTC (playout-delay=0..${maxPlayoutMs}ms)`,
         status: this.engineStatus,
         error: this.engineError,
         httpPort: this.getWebRtcHttpPort(),
         mediaPort: this.getWebRtcMediaPort(),
+        maxPlayoutMs,
       },
       hardware: this.hardware,
       autoQuality: this.settings.autoQuality !== false,
@@ -1641,6 +1747,8 @@ class StreamManager {
 
   stopAll() {
     this.stopping = true;
+    clearTimeout(this._networkSyncTimer);
+    this._networkSyncTimer = null;
     clearInterval(this.windowTrackerTimer);
     this.windowTrackerTimer = null;
     this.stopAudioStream();

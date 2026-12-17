@@ -144,7 +144,7 @@
     peer.ontrack = (ev) => {
       if (audioPc !== peer) return;
       audioEl.srcObject = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
-      try { if (ev.receiver && 'playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0; } catch {}
+      try { if (ev.receiver && 'playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0.02; } catch {}
       audioEl.muted = false;
       audioEl.play().catch(() => {});
     };
@@ -411,7 +411,7 @@
     peer.ontrack = (ev) => {
       if (peers.get(screenId) !== peer) return;
       videoEl.srcObject = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
-      try { if (ev.receiver && 'playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0; } catch {}
+      try { if (ev.receiver && 'playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0.02; } catch {}
       videoEl.play().catch(() => {});
     };
 

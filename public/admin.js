@@ -139,7 +139,10 @@
   // Automatically pick up newly opened apps (e.g. Media Player, Chrome, VLC) when returning to Admin tab
   window.addEventListener('focus', () => refreshWindowsList(false, 1500));
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) refreshWindowsList(false, 1500);
+    if (!document.hidden) {
+      refreshStatus();
+      refreshWindowsList(false, 1500);
+    }
   });
 
   function toast(msg, isErr = false) {
@@ -472,7 +475,7 @@
         imgEl.dataset.key = '';
         emptyEl.classList.remove('hidden');
         emptyEl.innerHTML = `${WIN_GRID_SVG}<span>ย่ออยู่</span>`;
-      } else {
+      } else if (!document.hidden) {
         const key = `${win.hwnd}@${thumbVersion}`;
         if (forceThumbReload || imgEl.dataset.key !== key) {
           imgEl.dataset.key = key;
@@ -2559,5 +2562,7 @@
   });
 
   refreshStatus();
-  setInterval(refreshStatus, 2000);
+  setInterval(() => {
+    if (!document.hidden) refreshStatus();
+  }, 2000);
 })();

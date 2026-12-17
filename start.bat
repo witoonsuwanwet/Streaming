@@ -103,7 +103,7 @@ echo.
 echo ======================================================
 echo   Stopping any previous LAN Extend TV instance...
 echo ======================================================
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and (($_.Name -eq 'node.exe' -and ($_.CommandLine -like '*server\index.js*' -or $_.CommandLine -like '*server/index.js*')) -or ($_.Name -eq 'powershell.exe' -and $_.CommandLine -like '*offline-hotspot.ps1*') -or ($_.Name -eq 'ffmpeg.exe' -and ($_.CommandLine -like '*127.0.0.1:88*' -or $_.CommandLine -like '*127.0.0.1:8090*'))) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and (($_.Name -eq 'node.exe' -and ($_.CommandLine -like '*server\index.js*' -or $_.CommandLine -like '*server/index.js*')) -or ($_.Name -eq 'powershell.exe' -and $_.CommandLine -like '*offline-hotspot.ps1*') -or ($_.Name -eq 'ffmpeg.exe' -and ($_.CommandLine -like '*127.0.0.1:88*' -or $_.CommandLine -like '*127.0.0.1:8090*')) -or ($_.Name -eq 'pnputil.exe' -and ($_.CommandLine -like '*MTTVDD*' -or $_.CommandLine -like '*VirtualDisplay*' -or $_.CommandLine -like '*ROOT\DISPLAY\*' -or $_.CommandLine -like '*/class Display*'))) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
 taskkill /F /T /IM webrtc-engine.exe /IM mediamtx.exe /IM audio-capture.exe /IM input-agent.exe /IM vdd-helper.exe /IM cloudflared.exe >nul 2>&1
 timeout /t 1 /nobreak >nul
 

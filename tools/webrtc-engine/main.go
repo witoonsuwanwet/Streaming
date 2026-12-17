@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/interceptor"
@@ -22,16 +25,79 @@ import (
 
 const playoutDelayURI = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
 
-// PlayoutDelayInterceptor injects RTP playout-delay (min=0ms, max=40ms) on every video packet
-// so LAN stays near-zero latency while Wi-Fi / Hotspot jitter up to 40ms is absorbed smoothly!
-type PlayoutDelayInterceptor struct {
-	interceptor.NoOp
+// PlayoutDelayConfig holds a live-updatable maximum RTP playout-delay ceiling (in ms)
+// so LAN stays near-zero latency (0..60ms) while Wi-Fi (0..120ms), Hotspot (0..150ms),
+// and Tunnel (0..300ms) absorb jitter smoothly without dropping frames.
+type PlayoutDelayConfig struct {
+	maxMs   atomic.Int32
+	encoded atomic.Pointer[[]byte]
 }
 
-type PlayoutDelayFactory struct{}
+func newPlayoutDelayConfig(initialMaxMs int) *PlayoutDelayConfig {
+	cfg := &PlayoutDelayConfig{}
+	cfg.SetMaxMs(initialMaxMs)
+	return cfg
+}
+
+func encodePlayoutDelayExt(minMs, maxMs int) []byte {
+	if minMs < 0 {
+		minMs = 0
+	}
+	if maxMs < minMs {
+		maxMs = minMs
+	}
+	// WebRTC playout-delay RTP header extension uses 12-bit values in 10ms units (0..4095)
+	minUnits := minMs / 10
+	maxUnits := (maxMs + 9) / 10
+	if minUnits > 0xFFF {
+		minUnits = 0xFFF
+	}
+	if maxUnits > 0xFFF {
+		maxUnits = 0xFFF
+	}
+	return []byte{
+		byte((minUnits >> 4) & 0xFF),
+		byte(((minUnits & 0x0F) << 4) | ((maxUnits >> 8) & 0x0F)),
+		byte(maxUnits & 0xFF),
+	}
+}
+
+func (c *PlayoutDelayConfig) SetMaxMs(ms int) int {
+	if ms < 0 {
+		ms = 0
+	}
+	if ms > 40950 {
+		ms = 40950
+	}
+	c.maxMs.Store(int32(ms))
+	ext := encodePlayoutDelayExt(0, ms)
+	c.encoded.Store(&ext)
+	return ms
+}
+
+func (c *PlayoutDelayConfig) MaxMs() int {
+	return int(c.maxMs.Load())
+}
+
+func (c *PlayoutDelayConfig) ExtensionBytes() []byte {
+	if p := c.encoded.Load(); p != nil {
+		return *p
+	}
+	return encodePlayoutDelayExt(0, 120)
+}
+
+// PlayoutDelayInterceptor injects RTP playout-delay (min=0ms, max=adaptive) on every video packet.
+type PlayoutDelayInterceptor struct {
+	interceptor.NoOp
+	cfg *PlayoutDelayConfig
+}
+
+type PlayoutDelayFactory struct {
+	cfg *PlayoutDelayConfig
+}
 
 func (f *PlayoutDelayFactory) NewInterceptor(id string) (interceptor.Interceptor, error) {
-	return &PlayoutDelayInterceptor{}, nil
+	return &PlayoutDelayInterceptor{cfg: f.cfg}, nil
 }
 
 func (p *PlayoutDelayInterceptor) BindLocalStream(info *interceptor.StreamInfo, writer interceptor.RTPWriter) interceptor.RTPWriter {
@@ -48,12 +114,75 @@ func (p *PlayoutDelayInterceptor) BindLocalStream(info *interceptor.StreamInfo, 
 	if extID == 0 {
 		return writer
 	}
-	// 12-bit MIN=0 (0ms), 12-bit MAX=4 (40ms, units of 10ms)
-	adaptiveDelay := []byte{0x00, 0x00, 0x04}
 	return interceptor.RTPWriterFunc(func(header *rtp.Header, payload []byte, attributes interceptor.Attributes) (int, error) {
-		_ = header.SetExtension(extID, adaptiveDelay)
+		_ = header.SetExtension(extID, p.cfg.ExtensionBytes())
 		return writer.Write(header, payload, attributes)
 	})
+}
+
+// framePacer produces steady 1/fps RTP sample durations (immune to Node/TCP arrival burst jitter)
+// and only clamps toward real elapsed time during idle/static pauses or genuinely slow capture.
+type framePacer struct {
+	nominalDur    time.Duration
+	idleThreshold time.Duration
+	maxClampDur   time.Duration
+	started       bool
+	lastEmit      time.Time
+	virtualNow    time.Time
+}
+
+func newFramePacer(fps float64) *framePacer {
+	if fps < 1 || fps > 240 {
+		fps = 60
+	}
+	// Use math.Ceil so 90kHz RTP tick conversion uint32(dur.Seconds() * 90000) yields exact
+	// integer ticks (1500 for 60fps, 3000 for 30fps, 750 for 120fps) instead of truncating to 1499/2999.
+	nominal := time.Duration(math.Ceil(float64(time.Second) / fps))
+	idleThr := 4 * nominal
+	if idleThr < 100*time.Millisecond {
+		idleThr = 100 * time.Millisecond
+	}
+	return &framePacer{
+		nominalDur:    nominal,
+		idleThreshold: idleThr,
+		maxClampDur:   250 * time.Millisecond,
+	}
+}
+
+func (p *framePacer) nextDuration(now time.Time) time.Duration {
+	if !p.started {
+		p.started = true
+		p.lastEmit = now
+		p.virtualNow = now.Add(p.nominalDur)
+		return p.nominalDur
+	}
+	elapsed := now.Sub(p.lastEmit)
+	p.lastEmit = now
+
+	drift := now.Sub(p.virtualNow)
+
+	if elapsed >= p.idleThreshold || drift >= 150*time.Millisecond {
+		dur := elapsed
+		if dur < p.nominalDur {
+			dur = p.nominalDur
+		}
+		if dur > p.maxClampDur {
+			dur = p.maxClampDur
+		}
+		if drift > 500*time.Millisecond {
+			p.virtualNow = now.Add(p.nominalDur)
+		} else {
+			p.virtualNow = p.virtualNow.Add(dur)
+		}
+		return dur
+	}
+
+	dur := p.nominalDur
+	p.virtualNow = p.virtualNow.Add(dur)
+	if p.virtualNow.Sub(now) > 150*time.Millisecond {
+		p.virtualNow = now.Add(150 * time.Millisecond)
+	}
+	return dur
 }
 
 // ===== Stream Channel State =====
@@ -194,6 +323,7 @@ type Engine struct {
 	mu         sync.RWMutex
 	channels   map[string]*StreamChannel
 	api        *webrtc.API
+	playoutCfg *PlayoutDelayConfig
 	notifyBase string
 	httpPort   int
 	mediaPort  int
@@ -209,7 +339,7 @@ func isVirtualIface(name string) bool {
 	return false
 }
 
-func newEngine(httpPort, mediaPort int, notifyBase string) (*Engine, error) {
+func newEngine(httpPort, mediaPort, maxPlayoutMs int, notifyBase string) (*Engine, error) {
 	me := &webrtc.MediaEngine{}
 	// Register H.264 (Baseline/Main/High) + Opus
 	if err := me.RegisterCodec(webrtc.RTPCodecParameters{
@@ -242,8 +372,9 @@ func newEngine(httpPort, mediaPort int, notifyBase string) (*Engine, error) {
 		return nil, err
 	}
 
+	playoutCfg := newPlayoutDelayConfig(maxPlayoutMs)
 	ir := &interceptor.Registry{}
-	ir.Add(&PlayoutDelayFactory{})
+	ir.Add(&PlayoutDelayFactory{cfg: playoutCfg})
 	if err := webrtc.RegisterDefaultInterceptors(me, ir); err != nil {
 		return nil, err
 	}
@@ -284,6 +415,7 @@ func newEngine(httpPort, mediaPort int, notifyBase string) (*Engine, error) {
 	eng := &Engine{
 		channels:   map[string]*StreamChannel{"audio": audioCh},
 		api:        api,
+		playoutCfg: playoutCfg,
 		notifyBase: strings.TrimRight(notifyBase, "/"),
 		httpPort:   httpPort,
 		mediaPort:  mediaPort,
@@ -349,11 +481,18 @@ func (e *Engine) handleVideoIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	fps := 60.0
+	if rawFps := strings.TrimSpace(r.URL.Query().Get("fps")); rawFps != "" {
+		if parsed, err := strconv.ParseFloat(rawFps, 64); err == nil && parsed >= 1 && parsed <= 240 {
+			fps = parsed
+		}
+	}
+
 	buf := make([]byte, 0, 256*1024)
 	tmp := make([]byte, 64*1024)
 	au := make([]byte, 0, 128*1024)
 	hasVcl := false
-	lastEmit := time.Now()
+	pacer := newFramePacer(fps)
 	startCode4 := []byte{0x00, 0x00, 0x00, 0x01}
 
 	flushAU := func() {
@@ -363,11 +502,7 @@ func (e *Engine) handleVideoIngest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		now := time.Now()
-		dur := now.Sub(lastEmit)
-		if dur <= 0 || dur > 200*time.Millisecond {
-			dur = 16666 * time.Microsecond
-		}
-		lastEmit = now
+		dur := pacer.nextDuration(now)
 
 		_ = ch.videoTrack.WriteSample(media.Sample{
 			Data:     au,
@@ -390,9 +525,21 @@ func (e *Engine) handleVideoIngest(w http.ResponseWriter, r *http.Request) {
 		}
 		nalType := nal[0] & 0x1F
 
-		// Access Unit boundary detection: if we already have VCL slice(s) and see AUD(9)/SPS(7)/PPS(8)/SEI(6)/Slice(1,5)
-		if hasVcl && (nalType == 9 || nalType == 7 || nalType == 8 || nalType == 6 || nalType == 5 || nalType == 1) {
-			flushAU()
+		// Access Unit boundary detection (ITU-T H.264 7.4.1.2.4):
+		// Non-VCL delimiters AUD(9)/SPS(7)/PPS(8)/SEI(6) always start a new AU once we have VCL slices.
+		// For VCL slices (1, 5), only flush when first_mb_in_slice == 0 (MSB of nal[1] is 1 in ue(v));
+		// continuation slices (first_mb_in_slice > 0, e.g. libx264 -tune zerolatency sliced-threads)
+		// belong to the SAME frame and must be kept inside the current AU!
+		if hasVcl {
+			isNewAU := nalType == 9 || nalType == 7 || nalType == 8 || nalType == 6
+			if !isNewAU && (nalType == 5 || nalType == 1) {
+				if len(nal) < 2 || (nal[1]&0x80) != 0 {
+					isNewAU = true
+				}
+			}
+			if isNewAU {
+				flushAU()
+			}
 		}
 
 		if nalType == 7 {
@@ -893,13 +1040,51 @@ func (e *Engine) handleStats(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(out)
 }
 
+func (e *Engine) handlePlayoutDelay(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		var nextMs int
+		hasVal := false
+		if q := strings.TrimSpace(r.URL.Query().Get("maxMs")); q != "" {
+			if parsed, err := strconv.Atoi(q); err == nil {
+				nextMs = parsed
+				hasVal = true
+			}
+		}
+		if !hasVal && r.Body != nil {
+			var body struct {
+				MaxMs *int `json:"maxMs"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err == nil && body.MaxMs != nil {
+				nextMs = *body.MaxMs
+				hasVal = true
+			}
+		}
+		if !hasVal {
+			http.Error(w, "missing maxMs", http.StatusBadRequest)
+			return
+		}
+		applied := e.playoutCfg.SetMaxMs(nextMs)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":           true,
+			"maxPlayoutMs": applied,
+		})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"maxPlayoutMs": e.playoutCfg.MaxMs(),
+	})
+}
+
 func main() {
 	httpPort := flag.Int("http-port", 8889, "Local WHEP & ingest HTTP port")
 	mediaPort := flag.Int("media-port", 8189, "WebRTC UDP/TCP Mux media port")
+	maxPlayoutMs := flag.Int("max-playout-ms", 120, "Maximum RTP playout-delay ceiling in ms (LAN=60, Wi-Fi=120, Hotspot=150, Tunnel=300)")
 	notifyBase := flag.String("notify", "http://127.0.0.1:8090", "Node.js callback base URL")
 	flag.Parse()
 
-	eng, err := newEngine(*httpPort, *mediaPort, *notifyBase)
+	eng, err := newEngine(*httpPort, *mediaPort, *maxPlayoutMs, *notifyBase)
 	if err != nil {
 		log.Fatalf("init webrtc-engine failed: %v", err)
 	}
@@ -911,10 +1096,11 @@ func main() {
 	mux.HandleFunc("/tap/", eng.handleTap)
 	mux.HandleFunc("/tap-audio/", eng.handleAudioTap)
 	mux.HandleFunc("/internal/stats", eng.handleStats)
+	mux.HandleFunc("/internal/playout-delay", eng.handlePlayoutDelay)
 	mux.HandleFunc("/", eng.handleWhep)
 
 	addr := fmt.Sprintf("127.0.0.1:%d", *httpPort)
-	log.Printf("Direct Zero-Buffer WebRTC Engine listening on %s (Media UDP/TCP :%d, playout-delay=0)", addr, *mediaPort)
+	log.Printf("Direct Zero-Buffer WebRTC Engine listening on %s (Media UDP/TCP :%d, playout-delay=0..%dms)", addr, *mediaPort, eng.playoutCfg.MaxMs())
 	if err := http.ListenAndServe(addr, mux); err != nil {
 		log.Fatalf("HTTP server error: %v", err)
 	}
