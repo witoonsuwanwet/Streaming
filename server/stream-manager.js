@@ -1111,14 +1111,12 @@ class StreamManager {
         activeViewers: activeScreensCount,
       });
       if (this.tunnelActive) {
-        // Tight Capped-CQ VBR ceiling over Cloudflare Tunnel eliminates TCP edge congestion & keeps latency ultra-low!
-        prof.bitrateKbps = Math.min(prof.bitrateKbps, activeScreensCount >= 3 ? 1400 : 1800);
-        prof.fps = Math.min(prof.fps, 30);
+        // Tight Capped-CQ VBR ceiling at 60fps over Cloudflare Tunnel eliminates TCP edge congestion & keeps latency ultra-low!
+        prof.bitrateKbps = Math.min(prof.bitrateKbps, activeScreensCount >= 3 ? 1800 : 2400);
       } else if (this.hotspotActive && effectiveNet !== 'event') {
-        // Prevent UDP flood from choking Windows Wi-Fi Direct SoftAP virtual adapter
-        const cap = activeScreensCount <= 1 ? 3800 : activeScreensCount === 2 ? 2600 : 2000;
+        // Prevent UDP flood from choking Windows Wi-Fi Direct SoftAP virtual adapter while preserving 60fps smoothness
+        const cap = activeScreensCount <= 1 ? 4200 : activeScreensCount === 2 ? 3200 : 2400;
         prof.bitrateKbps = Math.min(prof.bitrateKbps, cap);
-        if (activeScreensCount >= 2) prof.fps = Math.min(prof.fps, 30);
       }
       prof.width = Math.max(64, Number(prof.width) & ~1);
       prof.height = Math.max(64, Number(prof.height) & ~1);

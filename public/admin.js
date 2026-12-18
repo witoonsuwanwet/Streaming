@@ -1480,7 +1480,7 @@
       if (btnEventMode) {
         const isEv = data.networkMode === 'event';
         btnEventMode.className = `btn sm ${isEv ? 'primary' : 'ghost'}`;
-        btnEventMode.textContent = isEv ? 'โหมดอีเวนต์: เปิดอยู่ (1080p ประหยัดเน็ต)' : 'โหมดอีเวนต์ (1080p ประหยัดเน็ต)';
+        btnEventMode.textContent = isEv ? 'โหมดอีเวนต์: เปิดอยู่ (1080p60 ประหยัดเน็ต)' : 'โหมดอีเวนต์ (1080p60 ประหยัดเน็ต)';
       }
 
       renderDisplays(data.displays);
@@ -2683,7 +2683,7 @@
     const res = await apiPost('/api/settings/global', payload);
     toast(
       res.ok
-        ? (isCurrentlyEvent ? 'ปิดโหมดอีเวนต์ (กลับสู่โหมดอัตโนมัติ) แล้ว' : 'เปิดโหมดอีเวนต์แล้ว (1080p30 High VBR · กินเน็ตต่ำมาก)')
+        ? (isCurrentlyEvent ? 'ปิดโหมดอีเวนต์ (กลับสู่โหมดอัตโนมัติ) แล้ว' : 'เปิดโหมดอีเวนต์แล้ว (1080p60 High VBR · กินเน็ตต่ำมาก)')
         : (res.error || 'สลับโหมดอีเวนต์ไม่สำเร็จ'),
       !res.ok
     );

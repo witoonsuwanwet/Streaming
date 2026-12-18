@@ -177,29 +177,29 @@ function computeAutoStreamProfile({ hardware, networkType = 'wifi', nativeWidth 
   let prof;
   if (tier === 'ultra') {
     if (n === 1) prof = { ...capRes(3840, 2160), fps: 60, bitrateKbps: isLan ? 24000 : 14000 };
-    else if (n === 2) prof = { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 14000 : 7500 };
-    else prof = { ...capRes(isLan ? 2560 : 1920, isLan ? 1440 : 1080), fps: isLan ? 60 : 30, bitrateKbps: isLan ? 10000 : 3400 };
+    else if (n === 2) prof = { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 14000 : 8000 };
+    else prof = { ...capRes(isLan ? 2560 : 1920, isLan ? 1440 : 1080), fps: 60, bitrateKbps: isLan ? 10000 : 4000 };
   } else if (tier === 'high') {
-    if (n === 1) prof = { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 12000 : 7500 };
-    else if (n === 2) prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 8000 : 5000 };
-    else prof = { ...capRes(1920, 1080), fps: isLan ? 60 : 30, bitrateKbps: isLan ? 6000 : 3000 };
+    if (n === 1) prof = { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 12000 : 8000 };
+    else if (n === 2) prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 8000 : 5500 };
+    else prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 6000 : 3500 };
   } else if (tier === 'standard') {
-    if (n === 1) prof = { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 10000 : 6000 };
-    else if (n === 2) prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 6000 : 4200 };
-    else prof = { ...capRes(1920, 1080), fps: isLan ? 60 : 30, bitrateKbps: isLan ? 4500 : 2600 };
+    if (n === 1) prof = { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 10000 : 6500 };
+    else if (n === 2) prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 6000 : 4500 };
+    else prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 4500 : 3200 };
   } else {
     // Eco (CPU software only)
-    if (n >= 2) prof = { ...capRes(1280, 720), fps: 30, bitrateKbps: 2000 };
-    else prof = { ...capRes(1280, 720), fps: 30, bitrateKbps: 2800 };
+    if (n >= 2) prof = { ...capRes(1280, 720), fps: 60, bitrateKbps: 2400 };
+    else prof = { ...capRes(1280, 720), fps: 60, bitrateKbps: 3200 };
   }
 
-  // Crowded Event mode: keep crisp 1080p resolution for sharp slides/text while slashing RF airtime via 30fps + tight VBR ceiling
+  // Crowded Event mode: keep silky 1080p60 with Capped-CQ VBR (static slides drop to ~200-450 kbps, motion strictly capped!)
   if (networkType === 'event') {
     const evBudget = n >= 3
-      ? { maxW: 1920, maxH: 1080, fps: 30, bitrateKbps: 1600 }
+      ? { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 2200 }
       : n === 2
-      ? { maxW: 1920, maxH: 1080, fps: 30, bitrateKbps: 2000 }
-      : { maxW: 1920, maxH: 1080, fps: 30, bitrateKbps: 2600 };
+      ? { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 2600 }
+      : { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 3200 };
     const evRes = capRes(evBudget.maxW, evBudget.maxH);
     if (prof.width * prof.height > evRes.width * evRes.height) {
       prof.width = evRes.width;
@@ -210,13 +210,13 @@ function computeAutoStreamProfile({ hardware, networkType = 'wifi', nativeWidth 
     return prof;
   }
 
-  // Clamp against Hotspot / PC SoftAP budget: keep sharp 1080p@30fps on 2-4 Extend screens instead of blurry 720p@60fps!
+  // Clamp against Hotspot / PC SoftAP budget: keep sharp 1080p60 with Capped-CQ VBR!
   if (networkType === 'hotspot') {
     const hsBudget = n >= 3
-      ? { maxW: 1920, maxH: 1080, fps: 30, bitrateKbps: 2000 }
+      ? { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 2400 }
       : n === 2
-      ? { maxW: 1920, maxH: 1080, fps: 30, bitrateKbps: 2600 }
-      : { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 3800 };
+      ? { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 3200 }
+      : { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 4200 };
     const hsRes = capRes(hsBudget.maxW, hsBudget.maxH);
     if (prof.width * prof.height > hsRes.width * hsRes.height) {
       prof.width = hsRes.width;
