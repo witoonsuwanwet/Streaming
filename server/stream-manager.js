@@ -42,6 +42,7 @@ const { getLanAddresses } = require('./network');
 const { listWindowsDisplays } = require('./displays');
 const {
   listWindows,
+  listWindowsSafe,
   restoreWindow,
   moveWindowToDisplay,
   matchWindowTarget,
@@ -74,6 +75,8 @@ class StreamManager {
     this.engineProc = null;
     this.engineStatus = 'stopped';
     this.engineError = null;
+    this._engineStartPromise = null;
+    this._engineRestartTimer = null;
     this.activeWebrtcHttpPort = Number(settings.webrtcHttpPort) || 8889;
     this.activeWebrtcMediaPort = Number(settings.webrtcMediaPort) || 8189;
     this.onWebRtcPortsChanged = null;
@@ -84,6 +87,7 @@ class StreamManager {
     this.audioStatus = 'stopped';
     this.audioError = null;
     this.audioRestartTimer = null;
+    this.audioRestartTimers = new Map(); // screenId -> restart timeout
     this.savedSpeakerId = null;
     this.screenAudio = new Map();   // screenId -> per-screen isolated audio worker
 
@@ -99,12 +103,30 @@ class StreamManager {
   }
 
   resolveMaxPlayoutMs() {
-    if (this.tunnelActive) return 300;
-    if (this.hotspotActive) return 150;
+    if (this.tunnelActive) return 220;
     const netType = this.detectNetworkType();
-    if (netType === 'ethernet') return 60;
-    if (netType === 'hotspot') return 150;
-    return 120; // Wi-Fi / default
+    if (netType === 'event' || netType === 'hotspot' || this.hotspotActive) return 100;
+    if (netType === 'ethernet') return 50;
+    return 80; // Wi-Fi / default
+  }
+
+  _resolveH264Profile() {
+    const p = this.settings.h264Profile;
+    if (p === 'baseline' || p === 'main' || p === 'high') return p;
+    return 'high';
+  }
+
+  _resolveKeyframeSec() {
+    if (this.tunnelActive) return 1.5; // Fast 1.5s recovery over Cloudflare Tunnel TCP without 1s I-frame flooding
+    const netType = this.detectNetworkType();
+    if (netType === 'ethernet') return 2.0;
+    return 3.0; // 3.0s GOP on Event/Hotspot/Wi-Fi cuts I-frame Wi-Fi bursts by 67% (instant join via WebRTC IDR cache)
+  }
+
+  _isLowBandwidthMode() {
+    if (this.tunnelActive || this.hotspotActive) return true;
+    const netType = this.detectNetworkType();
+    return netType === 'event' || netType === 'hotspot';
   }
 
   syncPlayoutDelay() {
@@ -122,9 +144,10 @@ class StreamManager {
   }
 
   _computeEncodeSignature(screen, params, encoder) {
-    const kfSec = (this.tunnelActive || this.hotspotActive) ? 1.0 : 2.0;
+    const kfSec = this._resolveKeyframeSec();
     const gop = Math.max(24, Math.round(params.fps * kfSec));
-    const profile = this.settings.h264Profile === 'main' ? 'main' : 'baseline';
+    const profile = this._resolveH264Profile();
+    const lowBw = this._isLowBandwidthMode();
     return JSON.stringify({
       encoder,
       width: params.width,
@@ -134,6 +157,7 @@ class StreamManager {
       kfSec,
       gop,
       profile,
+      lowBw,
       displayIndex: Number(screen.displayIndex) || 0,
       sourceType: screen.sourceType || 'display',
       captureMode: screen.captureMode || 'auto',
@@ -264,11 +288,14 @@ class StreamManager {
   }
 
   async init() {
-    this.displays = await listWindowsDisplays();
+    const [displays, , gpus] = await Promise.all([
+      listWindowsDisplays(),
+      this.refreshAudioDevices(),
+      detectGpus(),
+      this.detectEncoders(),
+    ]);
+    this.displays = displays;
     this.windows = await listWindows(this.displays);
-    await this.refreshAudioDevices();
-    const gpus = await detectGpus();
-    await this.detectEncoders();
     this.hardware = classifyHardware(gpus, this.availableEncoders);
   }
 
@@ -394,7 +421,14 @@ class StreamManager {
 
     this.windowTrackerBusy = true;
     try {
-      const fresh = await listWindows(this.displays);
+      const res = typeof listWindowsSafe === 'function'
+        ? await listWindowsSafe(this.displays)
+        : { ok: true, windows: await listWindows(this.displays) };
+      // Never kill active window streams on a transient PowerShell/Win32 enumeration timeout!
+      if (!res || !res.ok || !Array.isArray(res.windows)) {
+        return;
+      }
+      const fresh = res.windows;
       this.windows = fresh;
 
       for (const { id, screen, worker } of activeWinScreens) {
@@ -541,11 +575,12 @@ class StreamManager {
       },
     ];
 
-    const available = [];
-    for (const enc of candidates) {
-      const ok = await this._probeFfmpeg(enc.probeArgs);
-      if (ok) available.push({ id: enc.id, label: enc.label });
-    }
+    const results = await Promise.all(
+      candidates.map(async (enc) => ({ enc, ok: await this._probeFfmpeg(enc.probeArgs) }))
+    );
+    const available = results
+      .filter((r) => r.ok)
+      .map((r) => ({ id: r.enc.id, label: r.enc.label }));
     this.availableEncoders = available;
     this.detectedEncoder = available.length > 0 ? available[0].id : 'libx264';
     return { detected: this.detectedEncoder, available: this.availableEncoders };
@@ -594,90 +629,148 @@ class StreamManager {
     return { httpPort: baseHttp, mediaPort: baseMedia, shifted: false };
   }
 
-  async startWebRtcEngine() {
-    if (this.engineProc) return;
+  _waitForWebRtcEngineReady(port, proc, timeoutMs = 4000) {
+    return new Promise((resolve) => {
+      const deadline = Date.now() + timeoutMs;
+      const probe = () => {
+        if (this.stopping || this.engineProc !== proc || proc.exitCode !== null || proc.killed) {
+          return resolve(false);
+        }
+        const req = http.get(
+          { hostname: '127.0.0.1', port, path: '/internal/stats', timeout: 500 },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode === 200);
+          }
+        );
+        req.on('error', () => {
+          if (Date.now() >= deadline) return resolve(false);
+          setTimeout(probe, 100);
+        });
+        req.on('timeout', () => {
+          req.destroy();
+        });
+      };
+      probe();
+    });
+  }
+
+  _killOrphanWebRtcEngine() {
+    return new Promise((resolve) => {
+      execFile('taskkill', ['/F', '/IM', 'webrtc-engine.exe'], { timeout: 2500, windowsHide: true }, (err) => {
+        resolve(!err);
+      });
+    });
+  }
+
+  async startWebRtcEngine({ reconnectWorkers = false } = {}) {
+    if (this._engineStartPromise) return this._engineStartPromise;
+    if (this.engineProc && this.engineProc.exitCode === null) return;
     if (!fs.existsSync(this.webrtcEnginePath)) {
       this.engineStatus = 'error';
       this.engineError = `ไม่พบ ${this.webrtcEnginePath} — กรุณารัน scripts\\build-tools.ps1 (ต้องติดตั้ง Go 1.22+) เพื่อคอมไพล์เครื่องมือลงโฟลเดอร์ bin\\`;
       console.warn(`[WebRTC Engine] ${this.engineError}`);
       return;
     }
-    this.engineStatus = 'starting';
-    this.engineError = null;
 
-    // Clean up any orphaned webrtc-engine.exe from an abrupt previous exit so port 8889/8189 is always free!
-    let killedOrphan = false;
-    try {
-      execFileSync('taskkill', ['/F', '/IM', 'webrtc-engine.exe'], {
-        timeout: 2500,
-        windowsHide: true,
-        stdio: 'ignore',
-      });
-      killedOrphan = true;
-    } catch {}
-    if (killedOrphan) {
-      await new Promise((r) => setTimeout(r, 250));
-    }
+    this._engineStartPromise = (async () => {
+      this.engineStatus = 'starting';
+      this.engineError = null;
+      clearTimeout(this._engineRestartTimer);
+      this._engineRestartTimer = null;
 
-    // If Windows kernel holds port 8889/8189 in an unkillable zombie socket, automatically shift to the next free port pair!
-    const ports = await this._findFreeWebRtcPorts();
-    this.activeWebrtcHttpPort = ports.httpPort;
-    this.activeWebrtcMediaPort = ports.mediaPort;
-    if (typeof this.onWebRtcPortsChanged === 'function') {
-      try { this.onWebRtcPortsChanged(ports.httpPort, ports.mediaPort); } catch {}
-    }
-    if (ports.shifted) {
-      console.warn(
-        `[WebRTC Engine] Port ${this.settings.webrtcHttpPort}/${this.settings.webrtcMediaPort} locked by Windows zombie socket — auto-switched to ${ports.httpPort}/${ports.mediaPort}`
-      );
-    }
-
-    const maxPlayoutMs = this.resolveMaxPlayoutMs();
-    const proc = spawn(
-      this.webrtcEnginePath,
-      [
-        '-http-port', String(ports.httpPort),
-        '-media-port', String(ports.mediaPort),
-        '-max-playout-ms', String(maxPlayoutMs),
-        '-notify', `http://127.0.0.1:${this.settings.httpPort}`,
-      ],
-      { cwd: this.binDir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
-    );
-    this.engineProc = proc;
-
-    let logTail = '';
-    const onLog = (c) => {
-      const s = c.toString('utf8');
-      logTail = (logTail + s).slice(-1200);
-    };
-    proc.stdout.on('data', onLog);
-    proc.stderr.on('data', onLog);
-
-    proc.on('error', (err) => {
-      if (this.engineProc === proc) this.engineProc = null;
-      this.engineStatus = 'error';
-      this.engineError = `ไม่สามารถเปิด webrtc-engine.exe ได้: ${err.message}`;
-      console.warn(`[WebRTC Engine] ${this.engineError}`);
-    });
-
-    proc.on('exit', (code) => {
-      if (this.engineProc === proc) this.engineProc = null;
-      this.engineStatus = this.stopping ? 'stopped' : 'error';
-      if (!this.stopping) {
-        this.engineError = `webrtc-engine exited (code ${code}): ${logTail.trim()}`;
-        setTimeout(() => {
-          if (!this.stopping && !this.engineProc) this.startWebRtcEngine();
-        }, 2000);
+      // Clean up any orphaned webrtc-engine.exe asynchronously without blocking the Node event loop
+      const killedOrphan = await this._killOrphanWebRtcEngine();
+      if (this.stopping) return;
+      if (killedOrphan) {
+        await new Promise((r) => setTimeout(r, 250));
       }
+      if (this.stopping) return;
+
+      // If Windows kernel holds port 8889/8189 in an unkillable zombie socket, automatically shift to the next free port pair!
+      const ports = await this._findFreeWebRtcPorts();
+      if (this.stopping) return;
+      this.activeWebrtcHttpPort = ports.httpPort;
+      this.activeWebrtcMediaPort = ports.mediaPort;
+      if (typeof this.onWebRtcPortsChanged === 'function') {
+        try { this.onWebRtcPortsChanged(ports.httpPort, ports.mediaPort); } catch {}
+      }
+      if (ports.shifted) {
+        console.warn(
+          `[WebRTC Engine] Port ${this.settings.webrtcHttpPort}/${this.settings.webrtcMediaPort} locked by Windows zombie socket — auto-switched to ${ports.httpPort}/${ports.mediaPort}`
+        );
+      }
+
+      const maxPlayoutMs = this.resolveMaxPlayoutMs();
+      const proc = spawn(
+        this.webrtcEnginePath,
+        [
+          '-http-port', String(ports.httpPort),
+          '-media-port', String(ports.mediaPort),
+          '-max-playout-ms', String(maxPlayoutMs),
+          '-notify', `http://127.0.0.1:${this.settings.httpPort}`,
+        ],
+        { cwd: this.binDir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+      );
+      this.engineProc = proc;
+
+      let logTail = '';
+      const onLog = (c) => {
+        const s = c.toString('utf8');
+        logTail = (logTail + s).slice(-1200);
+      };
+      proc.stdout.on('data', onLog);
+      proc.stderr.on('data', onLog);
+
+      proc.on('error', (err) => {
+        if (this.engineProc === proc) this.engineProc = null;
+        this.engineStatus = 'error';
+        this.engineError = `ไม่สามารถเปิด webrtc-engine.exe ได้: ${err.message}`;
+        console.warn(`[WebRTC Engine] ${this.engineError}`);
+      });
+
+      proc.on('exit', (code) => {
+        if (this.engineProc === proc) this.engineProc = null;
+        this.engineStatus = this.stopping ? 'stopped' : 'error';
+        if (!this.stopping) {
+          this.engineError = `webrtc-engine exited (code ${code}): ${logTail.trim()}`;
+          clearTimeout(this._engineRestartTimer);
+          this._engineRestartTimer = setTimeout(() => {
+            this._engineRestartTimer = null;
+            if (!this.stopping && !this.engineProc) {
+              this.startWebRtcEngine({ reconnectWorkers: true });
+            }
+          }, 2000);
+        }
+      });
+
+      const ready = await this._waitForWebRtcEngineReady(ports.httpPort, proc, 4000);
+      if (this.engineProc === proc && !proc.killed && proc.exitCode === null) {
+        this.engineStatus = 'running';
+        if (ready && reconnectWorkers) {
+          // Re-pipe all currently active video & audio encoders to the restarted WebRTC engine!
+          for (const [id, w] of this.workers.entries()) {
+            if (w && (w.status === 'running' || w.status === 'starting' || w.status === 'restarting')) {
+              this._spawnEncoder(id);
+            }
+          }
+          if (this.settings.audioEnabled !== false) {
+            for (const id of Array.from(this.screenAudio.keys())) {
+              this.startScreenAudio(id);
+            }
+          }
+        }
+      }
+    })().finally(() => {
+      this._engineStartPromise = null;
     });
 
-    await new Promise((r) => setTimeout(r, 600));
-    if (this.engineProc && !this.engineProc.killed) {
-      this.engineStatus = 'running';
-    }
+    return this._engineStartPromise;
   }
 
   stopWebRtcEngine() {
+    clearTimeout(this._engineRestartTimer);
+    this._engineRestartTimer = null;
     if (this.engineProc) {
       try { this.engineProc.kill('SIGKILL'); } catch {}
       this.engineProc = null;
@@ -754,7 +847,7 @@ class StreamManager {
     // Unmute host speaker -> switch Windows default playback back to real Speakers
     const targetRestore =
       this.savedSpeakerId ||
-      (this.audioDevices.find((d) => /speaker/i.test(d.name)) || this.audioDevices[0]).id;
+      (this.audioDevices.find((d) => /speaker|ลำโพง/i.test(d.name)) || this.audioDevices[0]).id;
 
     if (targetRestore) {
       await this.setDefaultAudioDevice(targetRestore);
@@ -821,6 +914,7 @@ class StreamManager {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    const audioBitrate = this._isLowBandwidthMode() ? '64k' : '96k';
     const ff = spawn(
       this.ffmpegPath,
       [
@@ -834,7 +928,11 @@ class StreamManager {
         '-i', 'pipe:0',
         '-vn',
         '-c:a', 'libopus',
-        '-b:a', '128k',
+        '-b:a', audioBitrate,
+        '-vbr', 'on',
+        '-dtx', '1',
+        '-fec', '1',
+        '-packet_loss', '10',
         '-application', 'lowdelay',
         '-frame_duration', '20',
         '-f', 'ogg',
@@ -852,9 +950,6 @@ class StreamManager {
       method: 'POST',
       headers: { 'Transfer-Encoding': 'chunked' },
     });
-    ingReq.on('socket', (s) => s.setNoDelay(true));
-    ingReq.on('error', () => {});
-
     const entry = {
       screenId,
       rect: rectArg,
@@ -862,17 +957,47 @@ class StreamManager {
       cap,
       ff,
       ingReq,
-      restartTimer: null,
       manualStop: false,
       audioApps: [],
       audioPeak: 0,
     };
     this.screenAudio.set(screenId, entry);
 
+    const onExit = () => {
+      if (this.screenAudio.get(screenId) !== entry) return;
+      try { cap.kill('SIGKILL'); } catch {}
+      try { ff.kill('SIGKILL'); } catch {}
+      try { ingReq.destroy(); } catch {}
+      this.screenAudio.delete(screenId);
+
+      if (entry.manualStop || this.stopping || this.settings.audioEnabled === false) return;
+      const w = this.workers.get(screenId);
+      if (w && (w.status === 'running' || w.status === 'starting' || w.status === 'restarting')) {
+        clearTimeout(this.audioRestartTimers.get(screenId));
+        const timer = setTimeout(() => {
+          this.audioRestartTimers.delete(screenId);
+          const wNow = this.workers.get(screenId);
+          if (!this.stopping && this.settings.audioEnabled !== false && !this.screenAudio.has(screenId) && wNow && (wNow.status === 'running' || wNow.status === 'starting' || wNow.status === 'restarting')) {
+            this.startScreenAudio(screenId);
+          }
+        }, 2000);
+        this.audioRestartTimers.set(screenId, timer);
+      }
+    };
+
+    ingReq.on('socket', (s) => s.setNoDelay(true));
+    ingReq.on('response', (res) => res.resume());
+    ingReq.on('error', onExit);
+    ingReq.on('close', () => {
+      if (!entry.manualStop && this.screenAudio.get(screenId) === entry) onExit();
+    });
+
+    cap.stdout.on('error', () => {});
+    ff.stdout.on('error', () => {});
+    ff.stdin.on('error', () => {});
     cap.stdout.pipe(ff.stdin);
     ff.stdout.pipe(ingReq);
 
-    ff.stdin.on('error', () => {});
     let capStderrBuf = '';
     cap.stderr.on('data', (c) => {
       capStderrBuf += c.toString('utf8');
@@ -902,25 +1027,6 @@ class StreamManager {
     this.audioStatus = 'running';
     this.audioError = null;
 
-    const onExit = () => {
-      if (this.screenAudio.get(screenId) !== entry) return;
-      try { cap.kill('SIGKILL'); } catch {}
-      try { ff.kill('SIGKILL'); } catch {}
-      try { ingReq.destroy(); } catch {}
-      this.screenAudio.delete(screenId);
-
-      if (entry.manualStop || this.stopping || this.settings.audioEnabled === false) return;
-      const w = this.workers.get(screenId);
-      if (w && (w.status === 'running' || w.status === 'starting' || w.status === 'restarting')) {
-        entry.restartTimer = setTimeout(() => {
-          const wNow = this.workers.get(screenId);
-          if (!this.stopping && this.settings.audioEnabled !== false && wNow && (wNow.status === 'running' || wNow.status === 'starting' || wNow.status === 'restarting')) {
-            this.startScreenAudio(screenId);
-          }
-        }, 2000);
-      }
-    };
-
     cap.on('error', onExit);
     ff.on('error', onExit);
     cap.on('exit', onExit);
@@ -928,10 +1034,11 @@ class StreamManager {
   }
 
   stopScreenAudio(screenId) {
+    clearTimeout(this.audioRestartTimers.get(screenId));
+    this.audioRestartTimers.delete(screenId);
     const entry = this.screenAudio.get(screenId);
     if (!entry) return;
     entry.manualStop = true;
-    clearTimeout(entry.restartTimer);
     if (entry.ingReq) { try { entry.ingReq.destroy(); } catch {} }
     if (entry.cap) { try { entry.cap.kill('SIGKILL'); } catch {} }
     if (entry.ff) { try { entry.ff.kill('SIGKILL'); } catch {} }
@@ -955,6 +1062,8 @@ class StreamManager {
 
   stopAudioStream() {
     clearTimeout(this.audioRestartTimer);
+    for (const timer of this.audioRestartTimers.values()) clearTimeout(timer);
+    this.audioRestartTimers.clear();
     for (const screenId of Array.from(this.screenAudio.keys())) {
       this.stopScreenAudio(screenId);
     }
@@ -974,9 +1083,13 @@ class StreamManager {
 
     const useAuto = this.settings.autoQuality !== false && screen.manualQuality !== true;
     if (useAuto) {
+      const dup = this.getDuplicateConfig();
+      const allScreens = dup && dup.enabled !== false
+        ? [...this.settings.screens, dup]
+        : this.settings.screens;
       const activeScreensCount = Math.max(
         1,
-        this.settings.screens.filter((s) => {
+        allScreens.filter((s) => {
           if (!s.enabled) return false;
           if (this.settings.onDemandEncoding !== false) {
             return (this.viewerCounts.get(s.id) || 0) > 0 || s.id === screen.id;
@@ -984,18 +1097,24 @@ class StreamManager {
           return true;
         }).length
       );
+      const detectedNet = this.detectNetworkType();
+      const effectiveNet = detectedNet === 'event'
+        ? 'event'
+        : this.tunnelActive
+        ? 'hotspot'
+        : detectedNet;
       const prof = computeAutoStreamProfile({
         hardware: this.hardware,
-        networkType: this.tunnelActive ? 'hotspot' : this.detectNetworkType(),
+        networkType: effectiveNet,
         nativeWidth: displayInfo.width,
         nativeHeight: displayInfo.height,
         activeViewers: activeScreensCount,
       });
       if (this.tunnelActive) {
-        // Cap bitrate for Cloudflare Tunnel public TCP edge to eliminate bufferbloat!
-        prof.bitrateKbps = Math.min(prof.bitrateKbps, 2800);
+        // Tight Capped-CQ VBR ceiling over Cloudflare Tunnel eliminates TCP edge congestion & keeps latency ultra-low!
+        prof.bitrateKbps = Math.min(prof.bitrateKbps, activeScreensCount >= 3 ? 1400 : 1800);
         prof.fps = Math.min(prof.fps, 30);
-      } else if (this.hotspotActive) {
+      } else if (this.hotspotActive && effectiveNet !== 'event') {
         // Prevent UDP flood from choking Windows Wi-Fi Direct SoftAP virtual adapter
         const cap = activeScreensCount <= 1 ? 3800 : activeScreensCount === 2 ? 2600 : 2000;
         prof.bitrateKbps = Math.min(prof.bitrateKbps, cap);
@@ -1003,7 +1122,7 @@ class StreamManager {
       }
       prof.width = Math.max(64, Number(prof.width) & ~1);
       prof.height = Math.max(64, Number(prof.height) & ~1);
-      return { ...prof, isAuto: true };
+      return { ...prof, isAuto: true, activeScreensCount };
     }
 
     return {
@@ -1012,6 +1131,7 @@ class StreamManager {
       fps: Number(screen.fps) || 60,
       bitrateKbps: Number(screen.bitrateKbps) || 5000,
       isAuto: false,
+      activeScreensCount: Math.max(1, this.workers.size),
     };
   }
 
@@ -1020,11 +1140,15 @@ class StreamManager {
     const height = params.height;
     const fps = params.fps;
     const pixels = width * height;
-    const bitrate = params.bitrateKbps;
-    const maxrate = Math.round(bitrate * 1.2);
-    // Healthy 0.5s VBV prevents keyframe QP pumping/flicker while async_depth=1 & bf=0 keep zero encode lag
-    const bufsize = Math.max(1500, Math.round(bitrate * 0.5));
-    let profile = this.settings.h264Profile === 'main' ? 'main' : 'baseline';
+    const lowBw = this._isLowBandwidthMode();
+    const isEvent = this.detectNetworkType() === 'event';
+    const maxrate = Math.max(600, Math.round(params.bitrateKbps));
+    // Capped-CQ VBR target average stays lower than peak maxrate so static slides use ~150-400 kbps!
+    const targetAvg = Math.max(500, Math.round(maxrate * (isEvent ? 0.65 : 0.72)));
+    // Tight VBV prevents single-frame bursts from overflowing crowded Wi-Fi AP / SoftAP TX queues
+    const bufsize = Math.max(800, Math.round(maxrate * (lowBw ? 0.35 : 0.45)));
+    const cq = isEvent ? '25' : lowBw ? '24' : '22';
+    let profile = this._resolveH264Profile();
     let level = '4.2';
 
     if (pixels > 1920 * 1080) {
@@ -1037,8 +1161,7 @@ class StreamManager {
       }
     }
 
-    // 1.0s IDR keyframe interval over Tunnel or Hotspot (fast recovery on Wi-Fi jitter); 2.0s on LAN (anti-flicker)
-    const kfSec = (this.tunnelActive || this.hotspotActive) ? 1.0 : 2.0;
+    const kfSec = this._resolveKeyframeSec();
     const gop = Math.max(24, Math.round(fps * kfSec));
     const forceKfArgs = ['-force_key_frames', `expr:gte(t,n_forced*${kfSec.toFixed(1)})`];
     const colorArgs = [
@@ -1053,40 +1176,44 @@ class StreamManager {
         '-c:v', 'h264_qsv',
         '-profile:v', profile,
         '-level:v', level,
-        '-preset', 'veryfast',
+        '-preset', 'faster',
         '-low_power', '1',
         '-look_ahead', '0',
         '-async_depth', '1',
         '-bf', '0',
         '-refs', '1',
-        '-qmin', '16',
-        '-qmax', '32',
+        '-qmin', '18',
+        '-qmax', lowBw ? '36' : '32',
         '-g', String(gop),
         '-idr_interval', '1',
         '-forced_idr', '1',
         ...forceKfArgs,
         ...colorArgs,
-        '-b:v', `${bitrate}k`,
+        '-b:v', `${targetAvg}k`,
         '-maxrate', `${maxrate}k`,
         '-bufsize', `${bufsize}k`,
       ];
     }
 
     if (encoder === 'h264_nvenc') {
+      const nvPreset = (params.activeScreensCount || 1) >= 3 ? 'p3' : 'p4';
       return [
         '-c:v', 'h264_nvenc',
         '-profile:v', profile,
         '-level:v', level,
-        '-preset', 'p1',
+        '-preset', nvPreset,
         '-tune', 'ull',
         '-zerolatency', '1',
-        '-rc', 'cbr',
+        '-rc', 'vbr',
+        '-cq', cq,
+        '-b:v', '0',
+        '-spatial-aq', '1',
+        '-aq-strength', '8',
         '-bf', '0',
         '-g', String(gop),
         '-forced-idr', '1',
         ...forceKfArgs,
         ...colorArgs,
-        '-b:v', `${bitrate}k`,
         '-maxrate', `${maxrate}k`,
         '-bufsize', `${bufsize}k`,
       ];
@@ -1101,15 +1228,20 @@ class StreamManager {
         '-level:v', level,
         '-usage', 'ultralowlatency',
         '-latency', 'true',
-        '-quality', 'speed',
+        '-quality', 'balanced',
         '-async_depth', '1',
-        '-rc', 'cbr',
+        '-rc', 'vbr_latency',
+        '-vbaq', 'true',
+        '-min_qp_i', '18',
+        '-max_qp_i', '36',
+        '-min_qp_p', '18',
+        '-max_qp_p', '36',
         '-bf', '0',
         '-g', String(gop),
         '-forced_idr', 'true',
         ...forceKfArgs,
         ...colorArgs,
-        '-b:v', `${bitrate}k`,
+        '-b:v', `${targetAvg}k`,
         '-maxrate', `${maxrate}k`,
         '-bufsize', `${bufsize}k`,
       ];
@@ -1119,14 +1251,14 @@ class StreamManager {
       '-c:v', 'libx264',
       '-profile:v', profile,
       '-level:v', level,
-      '-preset', 'ultrafast',
+      '-preset', 'superfast',
       '-tune', 'zerolatency',
+      '-crf', cq,
       '-bf', '0',
       '-refs', '1',
       '-g', String(gop),
       ...forceKfArgs,
       ...colorArgs,
-      '-b:v', `${bitrate}k`,
       '-maxrate', `${maxrate}k`,
       '-bufsize', `${bufsize}k`,
     ];
@@ -1146,8 +1278,12 @@ class StreamManager {
 
     const isWindowMode = screen.sourceType === 'window' && winRegion && captureBackend !== 'test';
     const winScalePad =
-      `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear:out_color_matrix=bt709:out_range=tv,` +
+      `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic:out_color_matrix=bt709:out_range=tv,` +
       `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=${pixFmt}`;
+    const sameDisplaySize = Number(displayInfo.width) === width && Number(displayInfo.height) === height;
+    const displayScaleFilter = sameDisplaySize
+      ? `scale=out_color_matrix=bt709:out_range=tv,format=${pixFmt}`
+      : `scale=${width}:${height}:flags=bicubic:out_color_matrix=bt709:out_range=tv,format=${pixFmt}`;
 
     if (captureBackend === 'test') {
       inputArgs.push('-re', '-f', 'lavfi', '-i', `testsrc2=size=${width}x${height}:rate=${fps}`);
@@ -1188,7 +1324,7 @@ class StreamManager {
         '-video_size', `${displayInfo.width}x${displayInfo.height}`,
         '-i', 'desktop'
       );
-      vf = `scale=${width}:${height}:flags=fast_bilinear:out_color_matrix=bt709:out_range=tv,format=${pixFmt}`;
+      vf = displayScaleFilter;
     } else if (captureBackend === 'ddagrab_qsv' && encoder === 'h264_qsv') {
       preInputArgs.push(
         '-init_hw_device', 'd3d11va=d3d',
@@ -1200,7 +1336,7 @@ class StreamManager {
       vf = `hwmap=derive_device=qsv,vpp_qsv=w=${width}:h=${height}:format=nv12:out_range=tv:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709`;
     } else {
       inputArgs.push('-f', 'lavfi', '-i', `ddagrab=output_idx=${displayIdx}:framerate=${fps}:draw_mouse=1`);
-      vf = `hwdownload,format=bgra,scale=${width}:${height}:flags=fast_bilinear:out_color_matrix=bt709:out_range=tv,format=${pixFmt}`;
+      vf = `hwdownload,format=bgra,${displayScaleFilter}`;
     }
 
     const encoderArgs = this._buildEncoderArgs(params, encoder);
@@ -1227,26 +1363,38 @@ class StreamManager {
   }
 
   // ===== On-Demand Viewer Lifecycle Hooks =====
-  onViewerJoin(screenId) {
+  onViewerJoin(screenId, authoritativeCount = null) {
     clearTimeout(this.idleTimers.get(screenId));
     this.idleTimers.delete(screenId);
 
     const prev = this.viewerCounts.get(screenId) || 0;
-    this.viewerCounts.set(screenId, prev + 1);
+    const next = Number.isInteger(authoritativeCount) && authoritativeCount >= 0
+      ? Math.max(1, authoritativeCount)
+      : prev + 1;
+    this.viewerCounts.set(screenId, next);
 
     const screen = this._getScreenConfig(screenId);
     if (!screen || !screen.enabled) return;
 
     const w = this.workers.get(screenId);
-    if (!w || w.status === 'standby' || w.status === 'stopped') {
+    if (!w || w.status === 'standby' || w.status === 'stopped' || (w.status === 'error' && !w.manualStop)) {
       this._spawnEncoder(screenId);
+    }
+    if (prev === 0 && next > 0 && this.settings.autoQuality !== false) {
+      this._scheduleNetworkEncoderSync();
     }
   }
 
-  onViewerLeave(screenId) {
+  onViewerLeave(screenId, authoritativeCount = null) {
     const prev = this.viewerCounts.get(screenId) || 0;
-    const next = Math.max(0, prev - 1);
+    const next = Number.isInteger(authoritativeCount) && authoritativeCount >= 0
+      ? authoritativeCount
+      : Math.max(0, prev - 1);
     this.viewerCounts.set(screenId, next);
+
+    if (prev > 0 && next === 0 && this.settings.autoQuality !== false) {
+      this._scheduleNetworkEncoderSync();
+    }
 
     if (next === 0 && this.settings.onDemandEncoding !== false) {
       clearTimeout(this.idleTimers.get(screenId));
@@ -1456,10 +1604,20 @@ class StreamManager {
       method: 'POST',
       headers: { 'Transfer-Encoding': 'chunked' },
     });
+    const onIngestBroken = () => {
+      if (worker.ingestReq === ingReq) worker.ingestReq = null;
+      // If ingest pipe broke while FFmpeg is still alive (e.g. engine restart), kill FFmpeg so it restarts cleanly!
+      if (!worker.manualStop && !this.stopping && worker.proc === proc && proc.exitCode === null && !proc.killed) {
+        try { proc.kill('SIGKILL'); } catch {}
+      }
+    };
     ingReq.on('socket', (s) => s.setNoDelay(true));
-    ingReq.on('error', () => {});
+    ingReq.on('response', (res) => res.resume());
+    ingReq.on('error', onIngestBroken);
+    ingReq.on('close', onIngestBroken);
     worker.ingestReq = ingReq;
 
+    proc.stdout.on('error', () => {});
     proc.stdout.pipe(ingReq);
 
     // Ensure isolated per-screen audio is running without killing/restarting an already-healthy audio stream!
@@ -1510,6 +1668,7 @@ class StreamManager {
         }
         if (worker.fallbackStep <= 1 && (captureBackend === 'ddagrab' || captureBackend === 'ddagrab_qsv')) {
           await this.refreshDisplays();
+          if (worker.manualStop || this.stopping || this.workers.get(screenId) !== worker) return;
           this._spawnEncoder(screenId, 'gdigrab');
           return;
         }
@@ -1525,8 +1684,9 @@ class StreamManager {
       clearTimeout(worker.restartTimer);
       worker.restartTimer = setTimeout(async () => {
         const latest = this._getScreenConfig(screenId);
-        if (!this.stopping && latest && latest.enabled && !worker.manualStop) {
+        if (!this.stopping && latest && latest.enabled && !worker.manualStop && this.workers.get(screenId) === worker) {
           await this.refreshDisplays();
+          if (this.stopping || worker.manualStop || this.workers.get(screenId) !== worker) return;
           this.startScreen(screenId);
         }
       }, 3000);
@@ -1621,6 +1781,7 @@ class StreamManager {
       ],
       { detached: true, stdio: 'ignore', windowsHide: false }
     );
+    proc.on('error', () => {});
     proc.unref();
     return { ok: true, browser: found.name, screenId, rect: `${d.x},${d.y},${d.width}x${d.height}` };
   }

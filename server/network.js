@@ -2,11 +2,20 @@
 
 const os = require('os');
 
+let _lanCache = null;
+let _lanCacheAt = 0;
+const LAN_CACHE_TTL_MS = 2000;
+
 /**
  * Detect local LAN IPv4 addresses (Ethernet, Wi-Fi, Phone Hotspot, USB Tethering),
  * filtering out WSL/Hyper-V/Docker/Loopback/APIPA so WebRTC ICE connects instantaneously.
  */
-function getLanAddresses() {
+function getLanAddresses(opts = {}) {
+  const now = Date.now();
+  if (!opts.fresh && _lanCache && now - _lanCacheAt < LAN_CACHE_TTL_MS) {
+    return _lanCache;
+  }
+
   const ifaces = os.networkInterfaces();
   const candidates = [];
 
@@ -27,18 +36,19 @@ function getLanAddresses() {
       lower.includes('wireguard') ||
       lower.includes('wintun') ||
       lower.includes('clash') ||
-      lower.includes('loopback');
+      lower.includes('loopback') ||
+      lower.includes('bluetooth');
 
     for (const addr of addrs) {
-      if (addr.family !== 'IPv4' || addr.internal) continue;
+      if ((addr.family !== 'IPv4' && addr.family !== 4) || addr.internal) continue;
       if (addr.address.startsWith('169.254.')) continue; // APIPA
       const isVpnAddr = isVirtual || addr.address.startsWith('26.') || addr.address.startsWith('25.');
 
       let priority = 60;
       if (isVpnAddr) priority = 10;
       else if (lower.includes('local area connection*')) priority = 95; // Windows Mobile Hotspot
-      else if (lower.includes('ethernet') || lower.includes('lan')) priority = 100;
       else if (lower.includes('wi-fi') || lower.includes('wifi') || lower.includes('wlan')) priority = 90;
+      else if (lower.includes('ethernet') || /\blan\b/.test(lower)) priority = 100;
 
       candidates.push({
         interface: name,
@@ -51,6 +61,8 @@ function getLanAddresses() {
   }
 
   candidates.sort((a, b) => b.priority - a.priority);
+  _lanCache = candidates;
+  _lanCacheAt = now;
   return candidates;
 }
 

@@ -27,10 +27,15 @@
   let zoom = 1.0; // 1.0 = fit all screens, up to 4.0 (400%)
   let activeTiles = [];
   const peers = new Map();
+  const peerGraceTimers = new Map();
+  const peerReconnectTimers = new Map();
   let audioPc = null;
   let audioOn = false;
 
   let inputWs = null;
+  let inputWsReconnectTimer = null;
+  let inputWsBackoffMs = 1500;
+  let pageUnloading = false;
   let controlEnabled = false;
   let nextRightClick = false;
   let toastTimer = null;
@@ -46,28 +51,39 @@
     return new Promise((resolve) => {
       if (peer.iceGatheringState === 'complete') return resolve();
       let done = false;
+      let timer = null;
       const finish = () => {
         if (done) return;
         done = true;
+        clearTimeout(timer);
         peer.removeEventListener('icegatheringstatechange', onSt);
         resolve();
       };
       const onSt = () => { if (peer.iceGatheringState === 'complete') finish(); };
       peer.addEventListener('icegatheringstatechange', onSt);
-      setTimeout(finish, maxMs);
+      timer = setTimeout(finish, maxMs);
     });
   }
 
   // ===== Unified Virtual-Desktop Input WebSocket =====
   function connectInputWs() {
-    if (inputWs) return;
+    if (inputWs || pageUnloading) return;
+    clearTimeout(inputWsReconnectTimer);
+    inputWsReconnectTimer = null;
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const sock = new WebSocket(`${proto}//${location.host}/ws/input/wall?special=1`);
     inputWs = sock;
+    sock.onopen = () => {
+      inputWsBackoffMs = 1500;
+    };
     sock.onclose = () => {
       if (inputWs === sock) {
         inputWs = null;
-        setTimeout(connectInputWs, 1500);
+        if (!pageUnloading) {
+          const delay = inputWsBackoffMs;
+          inputWsBackoffMs = Math.min(10000, Math.round(inputWsBackoffMs * 1.6));
+          inputWsReconnectTimer = setTimeout(connectInputWs, delay);
+        }
       }
     };
   }
@@ -80,7 +96,29 @@
     }
   }
 
+  function releaseActiveDrag() {
+    if (activePtr !== null) {
+      const btn = activeBtn !== null ? activeBtn : 0;
+      const pos = lastVirtPos || getVirtualPos(lastClientX, lastClientY);
+      if (pos && inputWs && inputWs.readyState === WebSocket.OPEN) {
+        inputWs.send(JSON.stringify({ t: 'up', btn, vx: pos.vx, vy: pos.vy }));
+      }
+      try { canvas.releasePointerCapture(activePtr); } catch {}
+      activePtr = null;
+      activeBtn = null;
+    }
+    if (panningPtr !== null) {
+      try { canvas.releasePointerCapture(panningPtr); } catch {}
+      panningPtr = null;
+      canvas.classList.remove('panning');
+    }
+    stopEdgePan();
+  }
+
   function setControl(on, silent = false) {
+    if (!on && controlEnabled) {
+      releaseActiveDrag();
+    }
     controlEnabled = Boolean(on);
     canvas.classList.toggle('ctrl-active', controlEnabled);
     btnCtrl.classList.toggle('ctrl-on', controlEnabled);
@@ -98,14 +136,16 @@
   btnCtrl.addEventListener('click', () => setControl(!controlEnabled));
 
   // ===== Zoom & Focus Screen Helpers =====
-  function applyZoom(newZoom, focusCenterRatioX = null) {
+  function applyZoom(newZoom, focusCenterRatioX = null, focusCenterRatioY = null) {
     const oldZoom = zoom;
     zoom = Math.max(1.0, Math.min(4.0, Math.round(newZoom * 100) / 100));
     btnZoomReset.textContent = `${Math.round(zoom * 100)}%`;
     viewport.classList.toggle('zoomed', zoom > 1.01);
 
     const prevW = baseWidth * oldZoom;
+    const prevH = baseHeight * oldZoom;
     const prevCenterX = (viewport.scrollLeft + viewport.clientWidth / 2) / Math.max(1, prevW);
+    const prevCenterY = (viewport.scrollTop + viewport.clientHeight / 2) / Math.max(1, prevH);
 
     const newW = Math.floor(baseWidth * zoom);
     const newH = Math.floor(baseHeight * zoom);
@@ -113,9 +153,10 @@
     canvas.style.height = `${newH}px`;
 
     const ratioX = focusCenterRatioX !== null ? focusCenterRatioX : prevCenterX;
+    const ratioY = focusCenterRatioY !== null ? focusCenterRatioY : prevCenterY;
     if (zoom > 1.01) {
       viewport.scrollLeft = Math.max(0, ratioX * newW - viewport.clientWidth / 2);
-      viewport.scrollTop = Math.max(0, (newH - viewport.clientHeight) / 2);
+      viewport.scrollTop = Math.max(0, ratioY * newH - viewport.clientHeight / 2);
     } else {
       viewport.scrollLeft = 0;
       viewport.scrollTop = 0;
@@ -127,7 +168,8 @@
     const tileRatioW = item.disp.width / bounds.width;
     const idealZoom = Math.min(3.5, Math.max(1.5, 0.72 / Math.max(0.15, tileRatioW)));
     const centerRatioX = ((item.disp.x - bounds.minX) + item.disp.width / 2) / bounds.width;
-    applyZoom(idealZoom, centerRatioX);
+    const centerRatioY = ((item.disp.y - bounds.minY) + item.disp.height / 2) / bounds.height;
+    applyZoom(idealZoom, centerRatioX, centerRatioY);
     showToast(`ซูมโฟกัสที่ ${item.screen.id.toUpperCase()} (${Math.round(zoom * 100)}%)`, 1600);
   }
 
@@ -138,20 +180,32 @@
   // ===== Audio Stream =====
   async function startAudio() {
     stopAudio();
-    const peer = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
-    audioPc = peer;
-    peer.addTransceiver('audio', { direction: 'recvonly' });
-    peer.ontrack = (ev) => {
-      if (audioPc !== peer) return;
-      audioEl.srcObject = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
-      try { if (ev.receiver && 'playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0.02; } catch {}
-      audioEl.muted = false;
-      audioEl.play().catch(() => {});
-    };
     try {
-      const offer = await peer.createOffer();
+      const peer = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
+      audioPc = peer;
+      if (typeof peer.addTransceiver === 'function') {
+        peer.addTransceiver('audio', { direction: 'recvonly' });
+      }
+      peer.ontrack = (ev) => {
+        if (audioPc !== peer) return;
+        audioEl.srcObject = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
+        try { if (ev.receiver && 'playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0.02; } catch {}
+        audioEl.muted = false;
+        audioEl.play().catch(() => {});
+      };
+      const onAudioDrop = () => {
+        if (audioPc !== peer) return;
+        if (['failed', 'closed'].includes(peer.iceConnectionState) || ['failed', 'closed'].includes(peer.connectionState)) {
+          stopAudio();
+          showToast('สตรีมเสียงหลุดการเชื่อมต่อ กดปุ่มเสียงเพื่อเชื่อมต่อใหม่');
+        }
+      };
+      peer.oniceconnectionstatechange = onAudioDrop;
+      peer.onconnectionstatechange = onAudioDrop;
+
+      const offer = await peer.createOffer({ offerToReceiveAudio: true });
       await peer.setLocalDescription(offer);
-      await waitIce(peer, 150);
+      await waitIce(peer, 300);
       const res = await fetch('/whep/audio/whep', {
         method: 'POST',
         headers: { 'Content-Type': 'application/sdp' },
@@ -259,6 +313,8 @@
 
   let lastMove = 0;
   let activePtr = null;
+  let activeBtn = null;
+  let lastVirtPos = null;
   let panningPtr = null;
   let panStartX = 0;
   let panStartY = 0;
@@ -290,6 +346,7 @@
     const pos = getVirtualPos(e.clientX, e.clientY);
     if (!pos) return;
     activePtr = e.pointerId;
+    lastVirtPos = pos;
     try { canvas.setPointerCapture(e.pointerId); } catch {}
     startEdgePan();
 
@@ -300,6 +357,7 @@
       btnRclick.textContent = 'คลิกขวาถัดไป: ปิด';
       btnRclick.classList.remove('primary');
     }
+    activeBtn = btn;
     sendInput({ t: 'down', btn, vx: pos.vx, vy: pos.vy });
   });
 
@@ -320,10 +378,11 @@
     lastMove = now;
     const pos = getVirtualPos(e.clientX, e.clientY);
     if (!pos) return;
+    lastVirtPos = pos;
     sendInput({ t: 'move', vx: pos.vx, vy: pos.vy });
   });
 
-  canvas.addEventListener('pointerup', (e) => {
+  const handlePointerEnd = (e) => {
     if (panningPtr === e.pointerId) {
       panningPtr = null;
       canvas.classList.remove('panning');
@@ -331,15 +390,21 @@
       return;
     }
     if (!controlEnabled) return;
+    if (activePtr !== null && activePtr !== e.pointerId) return;
     e.preventDefault();
     stopEdgePan();
-    const pos = getVirtualPos(e.clientX, e.clientY);
-    if (pos) sendInput({ t: 'up', btn: e.button, vx: pos.vx, vy: pos.vy });
+    const pos = getVirtualPos(e.clientX, e.clientY) || lastVirtPos;
+    const btn = activeBtn !== null ? activeBtn : e.button;
+    if (pos) sendInput({ t: 'up', btn, vx: pos.vx, vy: pos.vy });
     if (activePtr === e.pointerId) {
       activePtr = null;
+      activeBtn = null;
       try { canvas.releasePointerCapture(e.pointerId); } catch {}
     }
-  });
+  };
+
+  canvas.addEventListener('pointerup', handlePointerEnd);
+  canvas.addEventListener('pointercancel', handlePointerEnd);
 
   // Ctrl + Wheel zooms smoothly; normal Wheel scrolls Windows when controlling!
   viewport.addEventListener('wheel', (e) => {
@@ -366,14 +431,15 @@
     if (!controlEnabled || document.activeElement === kbdInput) return;
     if (['Shift', 'Control', 'Alt'].includes(e.key)) return;
     e.preventDefault();
-    sendInput({ t: 'key', key: e.key, ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey });
+    sendInput({ t: 'key', key: e.key, code: e.code || '', ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey });
   }, true);
 
   // ===== Layout & WebRTC Tiles =====
   function layoutCanvas() {
     if (activeTiles.length === 0) return;
-    const vw = viewport.clientWidth - 32;
-    const vh = viewport.clientHeight - 32;
+    // Use offsetWidth/offsetHeight so zoomed scrollbars never progressively shrink baseWidth/baseHeight on resize!
+    const vw = viewport.offsetWidth - 32;
+    const vh = viewport.offsetHeight - 32;
     if (vw <= 0 || vh <= 0) return;
 
     const aspect = bounds.width / bounds.height;
@@ -402,47 +468,130 @@
 
   window.addEventListener('resize', layoutCanvas);
 
+  function scheduleTileReconnect(screenId, videoEl, delayMs = 2000) {
+    if (pageUnloading) return;
+    clearTimeout(peerReconnectTimers.get(screenId));
+    const t = setTimeout(() => {
+      peerReconnectTimers.delete(screenId);
+      if (!pageUnloading) startTileStream(screenId, videoEl);
+    }, delayMs);
+    peerReconnectTimers.set(screenId, t);
+  }
+
+  function closeTilePeer(screenId, expectedPeer, videoEl) {
+    clearTimeout(peerGraceTimers.get(screenId));
+    peerGraceTimers.delete(screenId);
+    if (expectedPeer && peers.get(screenId) !== expectedPeer) return false;
+    const target = peers.get(screenId);
+    peers.delete(screenId); // delete BEFORE close() so oniceconnectionstatechange never double-schedules reconnect!
+    if (target) {
+      try { target.close(); } catch {}
+    }
+    if (videoEl) videoEl.srcObject = null;
+    return true;
+  }
+
   async function startTileStream(screenId, videoEl) {
-    if (peers.has(screenId)) return;
-    const peer = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
-    peers.set(screenId, peer);
-    peer.addTransceiver('video', { direction: 'recvonly' });
+    if (peers.has(screenId) || pageUnloading) return;
+    let peer;
+    try {
+      peer = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
+      peers.set(screenId, peer);
+      if (typeof peer.addTransceiver === 'function') {
+        peer.addTransceiver('video', { direction: 'recvonly' });
+      }
+    } catch {
+      scheduleTileReconnect(screenId, videoEl, 2500);
+      return;
+    }
+
+    const remoteStream = new MediaStream();
+    videoEl.srcObject = remoteStream;
 
     peer.ontrack = (ev) => {
       if (peers.get(screenId) !== peer) return;
-      videoEl.srcObject = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
+      if (!remoteStream.getTracks().includes(ev.track)) {
+        remoteStream.addTrack(ev.track);
+      }
+      if (videoEl.srcObject !== remoteStream) videoEl.srcObject = remoteStream;
       try { if (ev.receiver && 'playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0.02; } catch {}
       videoEl.play().catch(() => {});
     };
 
-    peer.oniceconnectionstatechange = () => {
+    const handleDrop = () => {
       if (peers.get(screenId) !== peer) return;
-      if (['failed', 'closed', 'disconnected'].includes(peer.iceConnectionState)) {
-        try { peer.close(); } catch {}
-        peers.delete(screenId);
-        setTimeout(() => startTileStream(screenId, videoEl), 2000);
+      const ice = peer.iceConnectionState;
+      const conn = peer.connectionState;
+      if (ice === 'connected' || ice === 'completed') {
+        clearTimeout(peerGraceTimers.get(screenId));
+        peerGraceTimers.delete(screenId);
+        return;
+      }
+      if (ice === 'disconnected') {
+        if (!peerGraceTimers.has(screenId)) {
+          const gt = setTimeout(() => {
+            peerGraceTimers.delete(screenId);
+            if (peers.get(screenId) === peer && ['disconnected', 'failed', 'closed'].includes(peer.iceConnectionState)) {
+              if (closeTilePeer(screenId, peer, videoEl)) scheduleTileReconnect(screenId, videoEl, 1800);
+            }
+          }, 5000);
+          peerGraceTimers.set(screenId, gt);
+        }
+        return;
+      }
+      if (ice === 'failed' || ice === 'closed' || conn === 'failed' || conn === 'closed') {
+        if (closeTilePeer(screenId, peer, videoEl)) scheduleTileReconnect(screenId, videoEl, 2000);
       }
     };
+    peer.oniceconnectionstatechange = handleDrop;
+    peer.onconnectionstatechange = handleDrop;
 
     try {
-      const offer = await peer.createOffer();
+      const offer = await peer.createOffer({ offerToReceiveVideo: true });
       await peer.setLocalDescription(offer);
-      await waitIce(peer, 120);
-      const res = await fetch(`/whep/${screenId}/whep`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/sdp' },
-        body: peer.localDescription.sdp,
-      });
+      await waitIce(peer, 300);
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const fetchTimer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
+      let res;
+      try {
+        res = await fetch(`/whep/${screenId}/whep`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/sdp' },
+          body: peer.localDescription.sdp,
+          signal: ctrl ? ctrl.signal : undefined,
+        });
+      } finally {
+        if (fetchTimer) clearTimeout(fetchTimer);
+      }
       if (!res.ok) throw new Error('not ready');
       const ans = await res.text();
       if (peers.get(screenId) !== peer) return;
       await peer.setRemoteDescription({ type: 'answer', sdp: ans });
     } catch {
-      try { peer.close(); } catch {}
-      peers.delete(screenId);
-      setTimeout(() => startTileStream(screenId, videoEl), 2200);
+      if (closeTilePeer(screenId, peer, videoEl)) {
+        scheduleTileReconnect(screenId, videoEl, 2200);
+      }
     }
   }
+
+  window.addEventListener('pagehide', () => {
+    pageUnloading = true;
+    clearTimeout(inputWsReconnectTimer);
+    releaseActiveDrag();
+    for (const t of peerGraceTimers.values()) clearTimeout(t);
+    peerGraceTimers.clear();
+    for (const t of peerReconnectTimers.values()) clearTimeout(t);
+    peerReconnectTimers.clear();
+    for (const [sid, p] of Array.from(peers.entries())) {
+      peers.delete(sid);
+      try { p.close(); } catch {}
+    }
+    stopAudio();
+    if (inputWs) {
+      try { inputWs.close(); } catch {}
+      inputWs = null;
+    }
+  });
 
   async function bootWall() {
     try {

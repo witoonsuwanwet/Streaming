@@ -88,12 +88,19 @@
 
   let currentScreen = null;
   let activeEngine = null;
+  let manualForcedEngine = null;
   let pc = null;
+  let whepSessionUrl = null;
   let ws = null;
   let inputWs = null;
+  let inputWsReconnectTimer = null;
+  let inputWsBackoffMs = 1500;
   let mediaSource = null;
+  let mediaSourceUrl = null;
   let sourceBuffer = null;
+  let activeMseCodec = null;
   let mseQueue = [];
+  let mseQueueBytes = 0;
   let reconnectTimer = null;
   let fallbackTimer = null;
   let iceGraceTimer = null;
@@ -103,6 +110,21 @@
   let heartbeatTimer = null;
   let toastTimer = null;
   let wakeLock = null;
+  let openingPlayer = false;
+  let latestNetworkType = 'wifi';
+  let lastStatsVideoBytes = 0;
+  let lastStatsTs = 0;
+  let mseBytesReceived = 0;
+  let lastMseStatsBytes = 0;
+  let lastMseStatsTs = 0;
+
+  function escapeHtml(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
   let reconnectAttempts = 0;
   let webrtcDropTimes = [];
   let autoPreferMse = false;
@@ -154,8 +176,10 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ sessionId: TAB_SESSION_ID }),
         });
+        if (currentScreen !== screenId) return;
         if (res.status === 409) {
           const body = await res.json().catch(() => ({}));
+          if (currentScreen !== screenId) return;
           if (body.reason === 'not_locked') {
             // Wi-Fi hiccup expired the lock — silently re-claim it instead of kicking TV back to menu!
             await acquireLock(screenId);
@@ -336,9 +360,17 @@
     const ph = document.getElementById(`ph-${screenId}`);
     if (!vid) return;
 
-    const peer = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
-    previewPeers.set(screenId, peer);
-    peer.addTransceiver('video', { direction: 'recvonly' });
+    let peer;
+    try {
+      peer = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
+      previewPeers.set(screenId, peer);
+      if (typeof peer.addTransceiver === 'function') {
+        peer.addTransceiver('video', { direction: 'recvonly' });
+      }
+    } catch {
+      stopPreview(screenId);
+      return;
+    }
 
     peer.ontrack = (ev) => {
       if (previewPeers.get(screenId) !== peer) return;
@@ -419,7 +451,7 @@
           <div class="card-body">
             <div class="card-row">
               <span class="tv-num">${s.isDuplicate ? 'DUPLICATE' : s.id.toUpperCase()}</span>
-              <span class="card-title" id="title-${s.id}">${s.name !== s.id.toUpperCase() ? s.name : ''}</span>
+              <span class="card-title" id="title-${s.id}">${s.name !== s.id.toUpperCase() ? escapeHtml(s.name) : ''}</span>
             </div>
             <div class="card-footer-row">
               <div class="card-meta" id="meta-${s.id}">${s.width}×${s.height} · ${s.fps}fps</div>
@@ -493,6 +525,7 @@
       const res = await fetch('/api/status', { cache: 'no-store' });
       const data = await res.json();
       latestRuntimeMode = data.runtimeMode || 'extend';
+      latestNetworkType = data.detectedNetworkType || data.networkMode || 'wifi';
       latestDuplicateData = data.duplicate || null;
       if (data.standby && typeof data.standby === 'object') {
         standbyConfig = { ...standbyConfig, ...data.standby };
@@ -649,18 +682,19 @@
       if (!img) return;
       if (vid) vid.classList.add('hidden');
       if (s.status === 'running' || s.status === 'standby' || s.enabled) {
-        const loader = new Image();
-        loader.onload = () => {
-          img.src = loader.src;
+        // Assign directly to img.src (single HTTP GET instead of double GET with Cache-Control: no-store!)
+        img.onload = () => {
+          if (currentScreen || livePreviewsEnabled) return;
           img.classList.remove('hidden');
           if (ph) ph.classList.add('hidden');
         };
-        loader.onerror = () => {
-          if (!img.src && ph) {
+        img.onerror = () => {
+          if (currentScreen || livePreviewsEnabled) return;
+          if (!img.naturalWidth && ph) {
             ph.textContent = `พร้อมเปิดดู ${s.id.toUpperCase()} (กด OK ได้เลย)`;
           }
         };
-        loader.src = `/api/thumb/${s.id}?t=${ts}`;
+        img.src = `/api/thumb/${s.id}?t=${ts}`;
       } else {
         img.classList.add('hidden');
         if (ph) ph.classList.remove('hidden');
@@ -690,9 +724,13 @@
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && !currentScreen) {
-      pollMenuStatus();
-      if (!livePreviewsEnabled) refreshThumbnails();
+    if (!document.hidden) {
+      if (currentScreen) {
+        requestWakeLock();
+      } else {
+        pollMenuStatus();
+        if (!livePreviewsEnabled) refreshThumbnails();
+      }
     }
   });
 
@@ -855,7 +893,8 @@
     const targetVol = Math.max(0, Math.min(1, ctrl.audioVolume / 100));
 
     video.volume = targetVol;
-    video.muted = shouldMute;
+    // Respect browser autoplay unlock gate so polling/WS updates never cause a 2.5s unmute->pause loop!
+    video.muted = shouldMute || audioUnlockAttached;
 
     if (standbyOverlay) {
       renderStandbyConfigVisuals();
@@ -916,6 +955,7 @@
             audioUnlockAttached = false;
             applyCurrentScreenControls();
             video.play().catch(() => {});
+            requestWakeLock();
             window.removeEventListener('pointerdown', unlock, true);
             window.removeEventListener('keydown', unlock, true);
           };
@@ -929,28 +969,50 @@
   }
 
   // ===== Remote Input WebSocket (/ws/input/:screenId?sessionId=...) =====
+  function isControlPermittedFor(screenId) {
+    if (!screenId) return false;
+    if (screenId === 'mirror') {
+      return Boolean(isSpecialMode || (latestDuplicateData && latestDuplicateData.allowControl));
+    }
+    return true;
+  }
+
   function connectInputWs(screenId) {
     closeInputWs();
+    if (!isControlPermittedFor(screenId)) return;
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const specialQ = isSpecialMode ? '&special=1' : '';
     const sock = new WebSocket(`${proto}//${location.host}/ws/input/${screenId}?sessionId=${encodeURIComponent(TAB_SESSION_ID)}${specialQ}`);
     inputWs = sock;
+    sock.onopen = () => {
+      inputWsBackoffMs = 1500;
+    };
     sock.onclose = () => {
       if (inputWs === sock) {
         inputWs = null;
-        if (currentScreen === screenId) {
-          setTimeout(() => {
-            if (currentScreen === screenId && !inputWs) connectInputWs(screenId);
-          }, 1500);
+        if (currentScreen === screenId && (controlEnabled || isControlPermittedFor(screenId))) {
+          const delay = inputWsBackoffMs;
+          inputWsBackoffMs = Math.min(10000, Math.round(inputWsBackoffMs * 1.6));
+          clearTimeout(inputWsReconnectTimer);
+          inputWsReconnectTimer = setTimeout(() => {
+            inputWsReconnectTimer = null;
+            if (currentScreen === screenId && !inputWs && isControlPermittedFor(screenId)) {
+              connectInputWs(screenId);
+            }
+          }, delay);
         }
       }
     };
   }
 
   function closeInputWs() {
+    clearTimeout(inputWsReconnectTimer);
+    inputWsReconnectTimer = null;
+    inputWsBackoffMs = 1500;
     if (inputWs) {
-      try { inputWs.close(); } catch {}
+      const s = inputWs;
       inputWs = null;
+      try { s.close(); } catch {}
     }
   }
 
@@ -1001,6 +1063,21 @@
   // Pointer & Touch Events directly on <video> -> Passed straight to Windows!
   let lastMoveSent = 0;
   let activePointerId = null;
+  let activePointerBtn = null;
+  let lastPointerCoords = null;
+
+  function releaseHeldPointer() {
+    if (activePointerId !== null) {
+      const btn = activePointerBtn !== null ? activePointerBtn : 0;
+      const c = lastPointerCoords || { nx: 0.5, ny: 0.5 };
+      if (inputWs && inputWs.readyState === WebSocket.OPEN) {
+        inputWs.send(JSON.stringify({ t: 'up', btn, nx: c.nx, ny: c.ny }));
+      }
+      try { video.releasePointerCapture(activePointerId); } catch {}
+      activePointerId = null;
+      activePointerBtn = null;
+    }
+  }
 
   video.addEventListener('contextmenu', (e) => {
     e.preventDefault();
@@ -1016,15 +1093,17 @@
     if (!coords) return;
 
     activePointerId = e.pointerId;
+    lastPointerCoords = coords;
     try { video.setPointerCapture(e.pointerId); } catch {}
 
     let btn = e.button;
     if (nextClickRight) {
       btn = 2;
       nextClickRight = false;
-      btnRclickMode.textContent = 'คลิกขวาครั้งถัดไป: ปิด';
+      btnRclickMode.textContent = 'คลิกขวาถัดไป: ปิด';
       btnRclickMode.classList.remove('active-chip');
     }
+    activePointerBtn = btn;
 
     sendInput({ t: 'down', btn, nx: coords.nx, ny: coords.ny });
   });
@@ -1040,28 +1119,32 @@
 
     const coords = getNormalizedVideoCoords(e.clientX, e.clientY);
     if (!coords) return;
+    lastPointerCoords = coords;
     sendInput({ t: 'move', nx: coords.nx, ny: coords.ny });
   });
 
-  video.addEventListener('pointerup', (e) => {
-    if (!controlEnabled || !currentScreen) return;
+  const handleVideoPointerEnd = (e) => {
+    if (activePointerId !== null && activePointerId !== e.pointerId) return;
+    if (!controlEnabled || !currentScreen) {
+      activePointerId = null;
+      activePointerBtn = null;
+      return;
+    }
     e.preventDefault();
-    const coords = getNormalizedVideoCoords(e.clientX, e.clientY);
+    const coords = getNormalizedVideoCoords(e.clientX, e.clientY) || lastPointerCoords;
+    const btn = activePointerBtn !== null ? activePointerBtn : e.button;
     if (coords) {
-      sendInput({ t: 'up', btn: e.button, nx: coords.nx, ny: coords.ny });
+      sendInput({ t: 'up', btn, nx: coords.nx, ny: coords.ny });
     }
     if (activePointerId === e.pointerId) {
       activePointerId = null;
+      activePointerBtn = null;
       try { video.releasePointerCapture(e.pointerId); } catch {}
     }
-  });
+  };
 
-  video.addEventListener('pointercancel', (e) => {
-    if (activePointerId === e.pointerId) {
-      activePointerId = null;
-      sendInput({ t: 'up', btn: 0, nx: 0.5, ny: 0.5 });
-    }
-  });
+  video.addEventListener('pointerup', handleVideoPointerEnd);
+  video.addEventListener('pointercancel', handleVideoPointerEnd);
 
   video.addEventListener('wheel', (e) => {
     if (!controlEnabled || !currentScreen) return;
@@ -1076,7 +1159,13 @@
       showToast('โหมด Duplicate ปิดการควบคุมไว้ (เปิดอนุญาตได้ในหน้า Admin)', 2800);
       return;
     }
+    if (!enabled && controlEnabled) {
+      releaseHeldPointer();
+    }
     controlEnabled = Boolean(enabled);
+    if (controlEnabled && currentScreen && !inputWs) {
+      connectInputWs(currentScreen);
+    }
     video.classList.toggle('control-active', controlEnabled);
     if (cornerPill) cornerPill.classList.toggle('active', controlEnabled);
 
@@ -1132,6 +1221,7 @@
     hud.classList.add('hidden');
     if (opening && !controlEnabled) {
       setControlMode(true, true);
+      if (!controlEnabled) return; // Control denied (e.g. read-only Duplicate)
     }
     kbdDrawer.classList.toggle('hidden', !opening);
     if (opening) setTimeout(() => kbdInput.focus(), 50);
@@ -1184,7 +1274,7 @@
 
   btnRclickMode.addEventListener('click', () => {
     nextClickRight = !nextClickRight;
-    btnRclickMode.textContent = nextClickRight ? 'คลิกขวาครั้งถัดไป: เปิด' : 'คลิกขวาครั้งถัดไป: ปิด';
+    btnRclickMode.textContent = nextClickRight ? 'คลิกขวาถัดไป: เปิด' : 'คลิกขวาถัดไป: ปิด';
     btnRclickMode.classList.toggle('active-chip', nextClickRight);
   });
 
@@ -1196,14 +1286,23 @@
     iceGraceTimer = null;
     clearInterval(driftTimer);
     clearInterval(statsTimer);
+    statsTimer = null;
+
+    if (whepSessionUrl) {
+      const delUrl = whepSessionUrl;
+      whepSessionUrl = null;
+      fetch(delUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
+    }
 
     if (pc) {
-      try { pc.close(); } catch {}
+      const oldPc = pc;
       pc = null;
+      try { oldPc.close(); } catch {}
     }
     if (ws) {
-      try { ws.close(); } catch {}
+      const oldWs = ws;
       ws = null;
+      try { oldWs.close(); } catch {}
     }
     if (mediaSource) {
       try {
@@ -1211,8 +1310,15 @@
       } catch {}
       mediaSource = null;
     }
+    if (mediaSourceUrl) {
+      try { URL.revokeObjectURL(mediaSourceUrl); } catch {}
+      mediaSourceUrl = null;
+    }
     sourceBuffer = null;
+    activeMseCodec = null;
     mseQueue = [];
+    mseQueueBytes = 0;
+    video.playbackRate = 1.0;
     video.srcObject = null;
     video.removeAttribute('src');
     try { video.load(); } catch {}
@@ -1224,7 +1330,8 @@
     reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
     const waitMs = Math.min(5000, delayMs + (reconnectAttempts - 1) * 650);
     reconnectTimer = setTimeout(() => {
-      if (currentScreen) connectStream(currentScreen, nextEngine || activeEngine);
+      // Preserve Auto-mode fallback unless the user explicitly forced an engine!
+      if (currentScreen) connectStream(currentScreen, nextEngine || manualForcedEngine);
     }, waitMs);
   }
 
@@ -1243,7 +1350,7 @@
   window.addEventListener('online', () => {
     if (currentScreen && statusOverlay && !statusOverlay.classList.contains('hidden')) {
       reconnectAttempts = 0;
-      scheduleReconnect(300, autoPreferMse && preferredMode === 'auto' ? 'mse' : activeEngine);
+      scheduleReconnect(300, autoPreferMse && preferredMode === 'auto' && !manualForcedEngine ? 'mse' : manualForcedEngine);
     }
   });
 
@@ -1259,39 +1366,63 @@
       return;
     }
 
-    const peer = new RTCPeerConnection({
-      iceServers: [],
-      bundlePolicy: 'max-bundle',
-    });
-    pc = peer;
-    peer.addTransceiver('video', { direction: 'recvonly' });
-    peer.addTransceiver('audio', { direction: 'recvonly' });
+    let peer;
+    try {
+      peer = new RTCPeerConnection({
+        iceServers: [],
+        bundlePolicy: 'max-bundle',
+      });
+      pc = peer;
+      if (typeof peer.addTransceiver === 'function') {
+        peer.addTransceiver('video', { direction: 'recvonly' });
+        peer.addTransceiver('audio', { direction: 'recvonly' });
+      }
+    } catch {
+      cleanupStream();
+      if (allowFallback) startMSE(screenId);
+      else setStatus('Browser ไม่รองรับ WebRTC', 'กด ☰ เมนู → สลับโหมด เพื่อใช้ MSE');
+      return;
+    }
 
     const remoteStream = new MediaStream();
     video.srcObject = remoteStream;
 
     let gotFrames = false;
+    const markFramesReady = () => {
+      if (pc !== peer) return;
+      if (video.readyState >= 2 || video.videoWidth > 0) {
+        gotFrames = true;
+        reconnectAttempts = 0;
+        clearTimeout(fallbackTimer);
+        clearTimeout(iceGraceTimer);
+        iceGraceTimer = null;
+        hideStatus();
+      }
+    };
+    const onVideoLoaded = () => markFramesReady();
+    video.addEventListener('loadeddata', onVideoLoaded, { once: true });
+    video.addEventListener('playing', onVideoLoaded, { once: true });
 
     peer.ontrack = (event) => {
       if (pc !== peer) return;
-      if (event.streams && event.streams[0]) {
-        if (video.srcObject !== event.streams[0]) {
-          video.srcObject = event.streams[0];
-        }
-      } else {
-        if (!remoteStream.getTracks().includes(event.track)) {
-          remoteStream.addTrack(event.track);
-        }
-        if (video.srcObject !== remoteStream) {
-          video.srcObject = remoteStream;
-        }
+      // Always merge incoming video + audio tracks into ONE MediaStream (never overwrite video.srcObject!)
+      if (!remoteStream.getTracks().includes(event.track)) {
+        remoteStream.addTrack(event.track);
+      }
+      if (video.srcObject !== remoteStream) {
+        video.srcObject = remoteStream;
       }
 
       try {
         if (event.receiver) {
-          // 20ms adaptive cushion absorbs Wi-Fi / Hotspot micro-jitter without noticeable delay
-          if ('playoutDelayHint' in event.receiver) event.receiver.playoutDelayHint = 0.02;
-          if ('jitterBufferTarget' in event.receiver) event.receiver.jitterBufferTarget = 20;
+          // Adaptive cushion: 20ms on wired LAN, 40ms on Wi-Fi, 60ms on Hotspot/Event to absorb RF jitter without ballooning latency
+          const targetMs = latestNetworkType === 'ethernet'
+            ? 20
+            : (latestNetworkType === 'event' || latestNetworkType === 'hotspot')
+            ? 60
+            : 40;
+          if ('playoutDelayHint' in event.receiver) event.receiver.playoutDelayHint = targetMs / 1000;
+          if ('jitterBufferTarget' in event.receiver) event.receiver.jitterBufferTarget = targetMs;
         }
       } catch {}
 
@@ -1315,19 +1446,23 @@
       }
       setStatus('สัญญาณ Wi-Fi สะดุด กำลังเชื่อมต่อใหม่...', `WebRTC: ${reasonLabel}`);
       cleanupStream();
-      scheduleReconnect(1500, 'webrtc');
+      scheduleReconnect(1500, null);
+    };
+
+    peer.onconnectionstatechange = () => {
+      if (pc !== peer) return;
+      if (peer.connectionState === 'failed' || peer.connectionState === 'closed') {
+        handleWebRtcDrop(`dtls-${peer.connectionState}`);
+      }
     };
 
     peer.oniceconnectionstatechange = () => {
       if (pc !== peer) return;
       const st = peer.iceConnectionState;
       if (st === 'connected' || st === 'completed') {
-        gotFrames = true;
-        reconnectAttempts = 0;
-        clearTimeout(fallbackTimer);
         clearTimeout(iceGraceTimer);
         iceGraceTimer = null;
-        hideStatus();
+        markFramesReady();
       } else if (st === 'disconnected') {
         // Transient Wi-Fi glitch: wait 5s for ICE to self-heal before tearing down the stream!
         if (!iceGraceTimer) {
@@ -1353,28 +1488,46 @@
     }
 
     try {
-      const offer = await peer.createOffer();
+      const offer = await peer.createOffer({ offerToReceiveVideo: true, offerToReceiveAudio: true });
       await peer.setLocalDescription(offer);
-      await waitIceGather(peer, 100);
+      await waitIceGather(peer, 400);
 
-      const res = await fetch(`/whep/${screenId}/whep`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/sdp' },
-        body: peer.localDescription.sdp,
-      });
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const fetchTimer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
+      let res;
+      try {
+        res = await fetch(`/whep/${screenId}/whep`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/sdp' },
+          body: peer.localDescription.sdp,
+          signal: ctrl ? ctrl.signal : undefined,
+        });
+      } finally {
+        if (fetchTimer) clearTimeout(fetchTimer);
+      }
       if (!res.ok) throw new Error(`Stream ยังไม่พร้อม (HTTP ${res.status})`);
+
+      const loc = res.headers.get('Location');
+      if (loc && loc.startsWith('/whep/')) {
+        whepSessionUrl = loc;
+      }
 
       const answerSdp = await res.text();
       if (pc !== peer) return;
       await peer.setRemoteDescription({ type: 'answer', sdp: answerSdp });
     } catch (err) {
       if (pc !== peer) return;
-      const friendlyErr = /failed to fetch|networkerror|load failed/i.test(String(err && err.message || ''))
+      if (allowFallback) {
+        cleanupStream();
+        startMSE(screenId);
+        return;
+      }
+      const friendlyErr = /failed to fetch|networkerror|load failed|aborted/i.test(String(err && err.message || ''))
         ? 'สัญญาณ Wi-Fi สะดุด กำลังเชื่อมต่อใหม่... (ตรวจว่าไม่ได้หลุดจาก Wi-Fi ของเครื่องหลัก)'
         : err.message;
       setStatus(`รอสัญญาณจาก ${screenId === 'mirror' ? 'DUPLICATE' : screenId.toUpperCase()}...`, friendlyErr);
       cleanupStream();
-      scheduleReconnect(1800);
+      scheduleReconnect(1800, null);
     }
   }
 
@@ -1384,23 +1537,48 @@
     hudEngine.textContent = 'MSE fMP4';
     setStatus(`กำลังเชื่อมต่อ ${screenId.toUpperCase()}...`, 'โหมด MSE fMP4');
 
-    if (typeof MediaSource === 'undefined') {
+    const MseCtor = window.MediaSource || window.ManagedMediaSource;
+    if (typeof MseCtor === 'undefined') {
       setStatus('Browser นี้ไม่รองรับทั้ง WebRTC และ MSE', 'แนะนำ Chrome / TV Bro / Odin Browser');
       return;
     }
 
-    const ms = new MediaSource();
+    const ms = new MseCtor();
     mediaSource = ms;
     mseQueue = [];
+    mseQueueBytes = 0;
+    mseBytesReceived = 0;
+    let mseSnappedLive = false;
     sourceBuffer = null;
-    video.src = URL.createObjectURL(ms);
+    activeMseCodec = null;
+    mediaSourceUrl = URL.createObjectURL(ms);
+    video.src = mediaSourceUrl;
+
+    const MAX_MSE_QUEUE_BYTES = 2 * 1024 * 1024;
+    const snapToLiveEdge = () => {
+      if (mediaSource !== ms || mseSnappedLive || !video.buffered || video.buffered.length === 0) return;
+      const start = video.buffered.start(0);
+      const end = video.buffered.end(video.buffered.length - 1);
+      if (end > start + 0.02) {
+        try {
+          video.currentTime = Math.max(start, end - 0.03);
+          mseSnappedLive = true;
+        } catch {}
+      }
+    };
+    const reconnectMse = (reason = 'รีเซ็ตตัวถอดรหัส MSE...') => {
+      if (mediaSource !== ms) return;
+      setStatus('กำลังเชื่อมต่อสตรีมใหม่...', reason);
+      cleanupStream();
+      scheduleReconnect(600, manualForcedEngine || (preferredMode === 'auto' ? 'mse' : null));
+    };
 
     const flushQueue = () => {
-      if (!sourceBuffer || sourceBuffer.updating || mseQueue.length === 0) return;
+      if (mediaSource !== ms || !sourceBuffer || sourceBuffer.updating || mseQueue.length === 0) return;
       // Merge all queued fMP4 fragments into ONE appendBuffer call — NEVER drop P-frames mid-GOP!
       let chunk;
       if (mseQueue.length === 1) {
-        chunk = mseQueue.shift();
+        chunk = mseQueue[0];
       } else {
         let total = 0;
         for (let i = 0; i < mseQueue.length; i++) total += mseQueue[i].byteLength;
@@ -1410,96 +1588,170 @@
           chunk.set(mseQueue[i], off);
           off += mseQueue[i].byteLength;
         }
-        mseQueue = [];
       }
       try {
         sourceBuffer.appendBuffer(chunk);
-      } catch {
-        try {
-          if (video.buffered.length > 0 && !sourceBuffer.updating) {
-            const s = video.buffered.start(0);
-            const e = video.buffered.end(0);
-            if (e - s > 1.2) sourceBuffer.remove(s, e - 0.5);
-          }
-        } catch {}
+        mseQueue = [];
+        mseQueueBytes = 0;
+      } catch (err) {
+        if (err && err.name === 'QuotaExceededError') {
+          // Preserve chunk in queue (do NOT lose init segment or keyframe!), aggressively evict old buffer
+          mseQueue = [chunk];
+          mseQueueBytes = chunk.byteLength;
+          try {
+            if (video.buffered.length > 0 && !sourceBuffer.updating) {
+              const s = video.buffered.start(0);
+              const e = video.buffered.end(video.buffered.length - 1);
+              const cutTo = Math.max(s + 0.1, Math.min(video.currentTime - 0.3, e - 0.3));
+              if (cutTo > s) {
+                sourceBuffer.remove(s, cutTo);
+                return;
+              }
+            }
+          } catch {}
+          reconnectMse('หน่วยความจำบัฟเฟอร์เต็ม กำลังรีเฟรช...');
+        } else {
+          reconnectMse('ตัวถอดรหัส MSE ขัดข้อง กำลังเชื่อมต่อใหม่...');
+        }
       }
     };
 
     ms.addEventListener('sourceopen', () => {
       if (mediaSource !== ms) return;
+      if (mediaSourceUrl) {
+        try { URL.revokeObjectURL(mediaSourceUrl); } catch {}
+        mediaSourceUrl = null;
+      }
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const socket = new WebSocket(`${proto}//${location.host}/ws/mse/${screenId}`);
       socket.binaryType = 'arraybuffer';
       ws = socket;
 
       socket.onmessage = (ev) => {
-        if (ws !== socket) return;
+        if (ws !== socket || mediaSource !== ms) return;
         if (typeof ev.data === 'string') {
           try {
             const msg = JSON.parse(ev.data);
-            if (msg.type === 'codec' && !sourceBuffer && ms.readyState === 'open') {
-              const mime = `video/mp4; codecs="${msg.codec}"`;
-              const fallbackMime = msg.codec && msg.codec.includes('mp4a')
-                ? 'video/mp4; codecs="avc1.42e029, mp4a.40.2"'
-                : 'video/mp4; codecs="avc1.42e029"';
-              const chosen = MediaSource.isTypeSupported(mime) ? mime : fallbackMime;
-              sourceBuffer = ms.addSourceBuffer(chosen);
-              sourceBuffer.mode = 'segments';
-              sourceBuffer.addEventListener('updateend', flushQueue);
+            if (msg.type === 'codec' && ms.readyState === 'open') {
+              // If server remuxer restarted with a different codec (e.g. audio+video -> video-only), cleanly recreate MSE!
+              if (sourceBuffer && activeMseCodec && msg.codec !== activeMseCodec) {
+                reconnectMse('สตรีมเปลี่ยนรูปแบบสัญญาณ กำลังซิงก์ใหม่...');
+                return;
+              }
+              if (!sourceBuffer) {
+                const mime = `video/mp4; codecs="${msg.codec}"`;
+                const fallbackMime = msg.codec && msg.codec.includes('mp4a')
+                  ? 'video/mp4; codecs="avc1.42e029, mp4a.40.2"'
+                  : 'video/mp4; codecs="avc1.42e029"';
+                const chosen = MseCtor.isTypeSupported(mime)
+                  ? mime
+                  : MseCtor.isTypeSupported(fallbackMime)
+                  ? fallbackMime
+                  : null;
+                if (!chosen) {
+                  setStatus('Browser ไม่รองรับ Codec สตรีมนี้', msg.codec || '');
+                  try { socket.close(); } catch {}
+                  return;
+                }
+                activeMseCodec = msg.codec;
+                sourceBuffer = ms.addSourceBuffer(chosen);
+                sourceBuffer.mode = 'segments';
+                sourceBuffer.addEventListener('updateend', () => {
+                  snapToLiveEdge();
+                  flushQueue();
+                });
+                flushQueue();
+              }
             }
-          } catch {}
+          } catch {
+            reconnectMse('ตั้งค่า MSE ไม่สำเร็จ กำลังลองใหม่...');
+          }
           return;
         }
-        mseQueue.push(new Uint8Array(ev.data));
+        const buf = new Uint8Array(ev.data);
+        mseBytesReceived += buf.byteLength;
+        if (mseQueueBytes + buf.byteLength > MAX_MSE_QUEUE_BYTES) {
+          reconnectMse('คิวภาพล้น (Wi-Fi ช้า) กำลังรีซิงก์...');
+          return;
+        }
+        mseQueue.push(buf);
+        mseQueueBytes += buf.byteLength;
         flushQueue();
-        if (video.paused && video.readyState >= 2) ensureAudioPlaying();
+        if (video.paused && video.readyState >= 2) {
+          snapToLiveEdge();
+          ensureAudioPlaying();
+        }
       };
 
       socket.onclose = () => {
         if (ws !== socket) return;
         setStatus('สัญญาณขาดหาย กำลังเชื่อมต่อใหม่...', 'กำลังรอสัญญาณจาก Host');
         cleanupStream();
-        scheduleReconnect(1800);
+        scheduleReconnect(1800, null);
       };
 
       socket.onerror = () => { try { socket.close(); } catch {} };
     });
 
     driftTimer = setInterval(() => {
-      if (!video.buffered || video.buffered.length === 0) return;
+      if (video.paused || video.readyState < 2 || !video.buffered || video.buffered.length === 0) return;
       const end = video.buffered.end(video.buffered.length - 1);
       const start = video.buffered.start(0);
+      if (!mseSnappedLive) {
+        snapToLiveEdge();
+        return;
+      }
       const lag = end - video.currentTime;
-      // Smooth playbackRate catch-up avoids Chrome MSE jumping backward to old keyframes!
-      if (lag > 0.9) {
+      // Ultra-low-latency MSE live-edge chase (hugs ~40-65ms local buffer over Cloudflare Tunnel!)
+      if (lag > 0.30) {
         video.playbackRate = 1.0;
-        video.currentTime = Math.max(start, end - 0.08);
-      } else if (lag > 0.38) {
+        video.currentTime = Math.max(start, end - 0.03);
+      } else if (lag > 0.14) {
         video.playbackRate = 1.15;
-      } else if (lag > 0.2) {
+      } else if (lag > 0.07) {
         video.playbackRate = 1.06;
-      } else if (video.playbackRate !== 1.0) {
+      } else if (lag <= 0.05 && video.playbackRate !== 1.0) {
         video.playbackRate = 1.0;
       }
-      if (sourceBuffer && !sourceBuffer.updating && video.currentTime - start > 3.0) {
-        try { sourceBuffer.remove(start, video.currentTime - 1.2); } catch {}
+      if (sourceBuffer && !sourceBuffer.updating && video.currentTime - start > 2.0) {
+        try { sourceBuffer.remove(start, video.currentTime - 0.8); } catch {}
       }
-    }, 180);
+    }, 80);
   }
+
+  video.addEventListener('error', () => {
+    if (currentScreen && activeEngine === 'mse') {
+      cleanupStream();
+      scheduleReconnect(1000, manualForcedEngine || 'mse');
+    }
+  });
 
   video.addEventListener('playing', () => {
     reconnectAttempts = 0;
     hideStatus();
   });
 
-  // ===== Stats Monitor =====
-  function startStatsMonitor() {
+  // ===== Stats Monitor (Only runs when stats overlay is toggled ON!) =====
+  function stopStatsMonitor() {
     clearInterval(statsTimer);
-    lastFrameCount = 0;
+    statsTimer = null;
+  }
+
+  function startStatsMonitor() {
+    stopStatsMonitor();
+    if (!showStats) return;
+    lastFrameCount = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality().totalVideoFrames : 0;
     lastFrameTs = performance.now();
+    lastStatsVideoBytes = 0;
+    lastStatsTs = 0;
+    lastMseStatsBytes = mseBytesReceived;
+    lastMseStatsTs = lastFrameTs;
 
     statsTimer = setInterval(async () => {
-      if (!showStats) return;
+      if (!showStats) {
+        stopStatsMonitor();
+        return;
+      }
       const now = performance.now();
       let fpsText = '-';
       if (video.getVideoPlaybackQuality) {
@@ -1521,7 +1773,21 @@
           stats.forEach((r) => {
             if (r.type === 'inbound-rtp' && r.kind === 'video') {
               const jitterMs = r.jitter ? (r.jitter * 1000).toFixed(1) : '0';
-              extra = ` | Jitter: ${jitterMs}ms | Lost: ${r.packetsLost || 0}`;
+              let mbpsStr = '';
+              if (typeof r.bytesReceived === 'number') {
+                if (lastStatsTs > 0 && now > lastStatsTs && r.bytesReceived >= lastStatsVideoBytes) {
+                  const kbps = ((r.bytesReceived - lastStatsVideoBytes) * 8) / (now - lastStatsTs);
+                  mbpsStr = kbps >= 1000 ? ` | ${(kbps / 1000).toFixed(2)} Mbps` : ` | ${Math.round(kbps)} kbps`;
+                }
+                lastStatsVideoBytes = r.bytesReceived;
+                lastStatsTs = now;
+              }
+              let jbStr = '';
+              if (r.jitterBufferDelay && r.jitterBufferEmittedCount) {
+                const jbMs = Math.round((r.jitterBufferDelay / r.jitterBufferEmittedCount) * 1000);
+                jbStr = ` | JB: ${jbMs}ms`;
+              }
+              extra = `${mbpsStr} | Jitter: ${jitterMs}ms${jbStr} | Lost: ${r.packetsLost || 0}`;
             } else if (r.type === 'inbound-rtp' && r.kind === 'audio') {
               audioExtra = `\nAudio: ${r.packetsReceived || 0} pkts | ${video.muted ? 'MUTED' : 'ON'}`;
             }
@@ -1529,7 +1795,14 @@
         } catch {}
       } else if (activeEngine === 'mse' && video.buffered.length > 0) {
         const lag = ((video.buffered.end(video.buffered.length - 1) - video.currentTime) * 1000).toFixed(0);
-        extra = ` | Buffer: ${lag}ms`;
+        let mbpsStr = '';
+        if (lastMseStatsTs > 0 && now > lastMseStatsTs && mseBytesReceived >= lastMseStatsBytes) {
+          const kbps = ((mseBytesReceived - lastMseStatsBytes) * 8) / (now - lastMseStatsTs);
+          mbpsStr = kbps >= 1000 ? ` | ${(kbps / 1000).toFixed(2)} Mbps` : ` | ${Math.round(kbps)} kbps`;
+        }
+        lastMseStatsBytes = mseBytesReceived;
+        lastMseStatsTs = now;
+        extra = `${mbpsStr} | Buffer: ${lag}ms`;
       }
 
       statsBox.textContent =
@@ -1611,14 +1884,26 @@
 
   function connectStream(screenId, forcedEngine = null) {
     cleanupStream();
+    const prevScreen = currentScreen;
     currentScreen = screenId;
     notifyPresenceState();
     const isMirror = screenId === 'mirror';
     hudLabel.textContent = isMirror
       ? 'DUPLICATE (แชร์จอเดียวกัน)'
       : (isSpecialMode ? `${screenId.toUpperCase()} (ควบคุมพิเศษ)` : screenId.toUpperCase());
-    if (!isSpecialMode && !isMirror) startHeartbeat(screenId);
-    connectInputWs(screenId);
+    if (!isSpecialMode && !isMirror) {
+      startHeartbeat(screenId);
+    } else {
+      stopHeartbeat();
+      if (prevScreen && prevScreen !== 'mirror' && prevScreen !== screenId) {
+        releaseLockAsync(prevScreen);
+      }
+    }
+    if (isControlPermittedFor(screenId)) {
+      connectInputWs(screenId);
+    } else {
+      closeInputWs();
+    }
 
     const mode = forcedEngine || ((isOnlineTunnelHost() || autoPreferMse) && preferredMode === 'auto' ? 'mse' : preferredMode);
     if (mode === 'mse') startMSE(screenId);
@@ -1626,37 +1911,47 @@
     else startWebRTC(screenId, true);
 
     applyCurrentScreenControls();
-    startStatsMonitor();
+    if (showStats) startStatsMonitor();
   }
 
   async function tryOpenPlayer(screenId, special = false) {
-    isSpecialMode = Boolean(special);
-    const isMirror = screenId === 'mirror';
-    if (!isSpecialMode && !isMirror) {
-      const res = await acquireLock(screenId);
-      if (!res.ok) {
-        const holder = res.data && res.data.lock
-          ? `${res.data.lock.deviceLabel} (${res.data.lock.clientIp})`
-          : 'เครื่องอื่น';
-        showToast(`${screenId.toUpperCase()} ถูกใช้งานอยู่โดย ${holder} — กด "ควบคุมพิเศษ" หากต้องการควบคุมโดยไม่แย่งจอ`);
-        pollMenuStatus();
-        return false;
+    if (openingPlayer) return false;
+    openingPlayer = true;
+    try {
+      const nextSpecial = Boolean(special);
+      const isMirror = screenId === 'mirror';
+      const prevScreen = currentScreen;
+      if (!nextSpecial && !isMirror) {
+        const res = await acquireLock(screenId);
+        if (!res.ok) {
+          const holder = res.data && res.data.lock
+            ? `${res.data.lock.deviceLabel} (${res.data.lock.clientIp})`
+            : 'เครื่องอื่น';
+          showToast(`${screenId.toUpperCase()} ถูกใช้งานอยู่โดย ${holder} — กด "ควบคุมพิเศษ" หากต้องการควบคุมโดยไม่แย่งจอ`);
+          pollMenuStatus();
+          return false;
+        }
+      } else if (prevScreen && prevScreen !== 'mirror' && !isSpecialMode) {
+        releaseLockAsync(prevScreen);
       }
-    }
 
-    stopThumbLoop();
-    stopAllPreviews();
-    menuView.classList.add('hidden');
-    playerView.classList.remove('hidden');
-    hud.classList.add('hidden');
-    kbdDrawer.classList.add('hidden');
-    setControlMode(false, true);
-    requestWakeLock();
-    connectStream(screenId);
-    if (isSpecialMode) {
-      showToast(`เปิด ${screenId.toUpperCase()} ในโหมดควบคุมพิเศษ (ไม่แย่งล็อก TV)`, 2600);
+      isSpecialMode = nextSpecial;
+      manualForcedEngine = null;
+      stopMenuPolling();
+      menuView.classList.add('hidden');
+      playerView.classList.remove('hidden');
+      hud.classList.add('hidden');
+      kbdDrawer.classList.add('hidden');
+      setControlMode(false, true);
+      requestWakeLock();
+      connectStream(screenId);
+      if (isSpecialMode) {
+        showToast(`เปิด ${screenId.toUpperCase()} ในโหมดควบคุมพิเศษ (ไม่แย่งล็อก TV)`, 2600);
+      }
+      return true;
+    } finally {
+      openingPlayer = false;
     }
-    return true;
   }
 
   async function openNextFreeScreen() {
@@ -1675,10 +1970,12 @@
   function returnToMenu() {
     const prev = currentScreen;
     currentScreen = null;
+    manualForcedEngine = null;
     notifyPresenceState();
     cleanupStream();
     closeInputWs();
     if (prev && prev !== 'mirror' && !isSpecialMode) releaseLockAsync(prev);
+    else stopHeartbeat();
     isSpecialMode = false;
     releaseWakeLock();
     kbdDrawer.classList.add('hidden');
@@ -1728,6 +2025,7 @@
     if (!currentScreen) return;
     hud.classList.add('hidden');
     const target = activeEngine === 'webrtc' ? 'mse' : 'webrtc';
+    manualForcedEngine = target;
     if (target === 'webrtc') {
       autoPreferMse = false;
       webrtcDropTimes = [];
@@ -1744,6 +2042,8 @@
   btnStats.addEventListener('click', () => {
     showStats = !showStats;
     statsBox.classList.toggle('hidden', !showStats);
+    if (showStats && currentScreen) startStatsMonitor();
+    else stopStatsMonitor();
   });
 
   btnBack.addEventListener('click', () => returnToMenu());
@@ -1753,18 +2053,19 @@
     // 1. Live Multi-Screen Wall D-Pad Navigation
     if (!menuView.classList.contains('hidden')) {
       const idx = cards.indexOf(document.activeElement);
-      if (e.key === 'ArrowRight') {
+      if (e.key === 'ArrowRight' && cards.length > 0) {
         e.preventDefault();
         cards[(idx + 1 + cards.length) % cards.length].focus();
-      } else if (e.key === 'ArrowLeft') {
+      } else if (e.key === 'ArrowLeft' && cards.length > 0) {
         e.preventDefault();
         cards[(idx - 1 + cards.length) % cards.length].focus();
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
-        btnPrefMode.focus();
+        if (btnPrefMode) btnPrefMode.focus();
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        (cards[0] || btnPrefMode).focus();
+        const target = cards[0] || btnPrefMode;
+        if (target) target.focus();
       }
       return;
     }
@@ -1787,6 +2088,7 @@
       sendInput({
         t: 'key',
         key: e.key,
+        code: e.code || '',
         ctrl: e.ctrlKey,
         alt: e.altKey,
         shift: e.shiftKey,
@@ -1820,7 +2122,8 @@
         // While bar or HUD is visible, navigate cleanly across visible buttons with D-pad and never auto-hide!
         clearTimeout(pillIdleTimer);
         if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
-          const scope = !hud.classList.contains('hidden') ? hud : cornerPill;
+          const inHud = document.activeElement && document.activeElement.closest && Boolean(document.activeElement.closest('#hud'));
+          const scope = inHud ? hud : cornerPill;
           const btns = Array.from(scope.querySelectorAll('button:not(.hidden)'));
           if (btns.length > 0) {
             const curIdx = btns.indexOf(document.activeElement);

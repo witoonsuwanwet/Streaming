@@ -71,12 +71,12 @@ const CONNECTIVITY_DOMAINS = [
   'lan.tv',
 ];
 
-// Minimal, browser-safe connectivity domains for Windows ICS hosts fallback (NEVER touches www.google.com / www.apple.com!)
+// Minimal, browser-safe connectivity domains for Windows ICS hosts fallback
+// (NEVER hijacks www.google.com, www.apple.com, www.gstatic.com, or cloudfront.net on host PC!)
 const ICS_HOSTS_DOMAINS = [
   'connectivitycheck.gstatic.com',
   'connectivitycheck.android.com',
   'connectivitycheck.gvt1.com',
-  'www.gstatic.com',
   'clients3.google.com',
   'clients1.google.com',
   'clients4.google.com',
@@ -85,7 +85,6 @@ const ICS_HOSTS_DOMAINS = [
   'lgtvonline.lge.com',
   'snu.lge.com',
   'check.tclking.com',
-  'd3nos8xcj2r5gj.cloudfront.net',
   'connectivitycheck.platform.hicloud.com',
   'captive.apple.com',
   'cp.cloudflare.com',
@@ -114,6 +113,9 @@ function hasLocalIpv4(targetIp) {
 
 function parseDnsQuestion(msg) {
   if (msg.length < 12) return null;
+  // Reject DNS responses (QR bit 0x80 set) and packets with 0 questions
+  if ((msg[2] & 0x80) !== 0) return null;
+  if (msg.readUInt16BE(4) < 1) return null;
   let off = 12;
   const labels = [];
   while (off < msg.length) {
@@ -196,6 +198,11 @@ class HotspotKeepAlive {
     this.dnsSock = null;
     this.httpSrv = null;
     this.httpsSrv = null;
+    this._dnsRetryAt = 0;
+    this._httpRetryAt = 0;
+    this._httpsRetryAt = 0;
+    this._hadIp = false;
+    this._lastPollMs = bindPollMs;
 
     this.dnsActive = false;
     this.dnsMode = 'stopped'; // 'stopped' | 'waiting' | 'udp53' | 'ics-hosts' | 'error'
@@ -220,6 +227,21 @@ class HotspotKeepAlive {
     }
   }
 
+  _pruneClientsIfNeeded() {
+    if (this.clients.size <= 500) return;
+    const now = Date.now();
+    for (const [k, v] of this.clients.entries()) {
+      if (now - (v.lastSeenAt || v.firstSeenAt) > 15 * 60 * 1000) {
+        this.clients.delete(k);
+      }
+    }
+    while (this.clients.size > 500) {
+      const oldest = this.clients.keys().next().value;
+      if (!oldest) break;
+      this.clients.delete(oldest);
+    }
+  }
+
   markClientValidated(ip) {
     if (!ip) return;
     const clean = String(ip).replace(/^::ffff:/, '');
@@ -232,6 +254,7 @@ class HotspotKeepAlive {
     cur.validated = true;
     cur.lastSeenAt = Date.now();
     this.clients.set(clean, cur);
+    this._pruneClientsIfNeeded();
   }
 
   _isTvProbeRequest(req, host) {
@@ -333,8 +356,9 @@ class HotspotKeepAlive {
     } catch {}
   }
 
-  _renderPortalHtml() {
-    const baseUrl = `http://${this.bindIp}:${this.appPort}`;
+  _renderPortalHtml(ip = null) {
+    const hostIp = ip || this.bindIp || '192.168.137.1';
+    const baseUrl = `http://${hostIp}:${this.appPort}`;
     return `<!DOCTYPE html>
 <html lang="th">
 <head>
@@ -371,7 +395,9 @@ class HotspotKeepAlive {
 
   _bindDns(bindIp) {
     if (this.dnsSock || this.dnsActive) return;
+    if (Date.now() < this._dnsRetryAt) return;
     try {
+      const targetIp = bindIp;
       const sock = dgram.createSocket('udp4');
       this.dnsSock = sock;
       sock.on('error', (err) => {
@@ -384,52 +410,62 @@ class HotspotKeepAlive {
           err &&
           err.code === 'EADDRINUSE' &&
           this.dnsPort === 53 &&
-          bindIp !== '127.0.0.1' &&
+          targetIp !== '127.0.0.1' &&
           process.platform === 'win32'
         ) {
-          if (this.applyHostsFallback(bindIp, true)) {
+          if (this.applyHostsFallback(targetIp, true)) {
             this.dnsActive = true;
             this.dnsMode = 'ics-hosts';
             this.dnsError = null;
             return;
           }
+          // Back off 30s if hosts fallback also failed (e.g., EACCES / AV lock)
+          this._dnsRetryAt = Date.now() + 30000;
+        } else if (!err || err.code !== 'EADDRNOTAVAIL') {
+          this._dnsRetryAt = Date.now() + 15000;
         }
         this.dnsMode = err && err.code === 'EADDRNOTAVAIL' ? 'waiting' : 'error';
         this.dnsError = err ? `${err.code || 'ERR'}: ${err.message}` : 'DNS bind failed';
       });
       sock.on('message', (msg, rinfo) => {
+        if (!this.running || this.dnsSock !== sock) return;
         const q = parseDnsQuestion(msg);
         if (!q) return;
-        const matched = CONNECTIVITY_DOMAINS.some(
-          (d) => q.name === d || q.name.endsWith('.' + d)
-        );
-        if (matched || q.name.endsWith('.lan') || q.name.endsWith('.local')) {
-          const resp = buildDnsResponse(msg, q, this.bindIp);
+        // Pure-offline hotspot: resolve locally immediately so Android/TVs never stall waiting for DNS timeout
+        const resp = buildDnsResponse(msg, q, targetIp);
+        try {
           sock.send(resp, rinfo.port, rinfo.address, () => {});
-        } else {
-          // Pure-offline hotspot: resolve locally immediately so Android never stalls waiting for DNS timeout
-          const resp = buildDnsResponse(msg, q, this.bindIp);
-          sock.send(resp, rinfo.port, rinfo.address, () => {});
-        }
+        } catch {}
       });
-      sock.bind(this.dnsPort, bindIp, () => {
+      sock.bind(this.dnsPort, targetIp, () => {
         if (this.dnsSock !== sock) return;
         this.dnsActive = true;
         this.dnsMode = 'udp53';
         this.dnsError = null;
+        this._dnsRetryAt = 0;
       });
     } catch (e) {
       this.dnsActive = false;
       this.dnsMode = 'error';
       this.dnsError = e.message;
+      this._dnsRetryAt = Date.now() + 15000;
     }
   }
 
   _bindHttp(bindIp) {
     if (this.httpSrv || this.httpActive) return;
+    if (Date.now() < this._httpRetryAt) return;
     try {
+      const targetIp = bindIp;
       const srv = http.createServer((req, res) => {
-        const parsed = new URL(req.url || '/', `http://${this.bindIp}`);
+        let parsed;
+        try {
+          parsed = new URL(req.url || '/', `http://${targetIp}`);
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'text/plain' });
+          res.end('Bad Request');
+          return;
+        }
         const urlPath = parsed.pathname.toLowerCase();
         const host = String((req.headers && req.headers.host) || '').toLowerCase();
         const clientIp = getReqIp(req);
@@ -438,10 +474,10 @@ class HotspotKeepAlive {
         if (urlPath === '/portal/confirm') {
           this.markClientValidated(clientIp);
           const next = parsed.searchParams.get('next') || '/';
-          const safeNext = next.startsWith('/') ? next : '/';
+          const safeNext = /^\/(?!\/)/.test(next) ? next : '/';
           res.writeHead(302, {
             'Cache-Control': 'no-store',
-            Location: `http://${this.bindIp}:${this.appPort}${safeNext}`,
+            Location: `http://${targetIp}:${this.appPort}${safeNext}`,
           });
           res.end();
           return;
@@ -449,7 +485,7 @@ class HotspotKeepAlive {
 
         // Captive Portal landing page
         if (urlPath === '/portal') {
-          const html = this._renderPortalHtml();
+          const html = this._renderPortalHtml(targetIp);
           res.writeHead(200, {
             'Content-Type': 'text/html; charset=utf-8',
             'Cache-Control': 'no-store',
@@ -486,7 +522,7 @@ class HotspotKeepAlive {
             res.writeHead(302, {
               'Cache-Control': 'no-store, no-cache',
               Connection: 'close',
-              Location: `http://${this.bindIp}/portal`,
+              Location: `http://${targetIp}/portal`,
             });
             res.end();
             return;
@@ -530,7 +566,7 @@ class HotspotKeepAlive {
         if (isAppleCheck) {
           this.probesServed++;
           if (this._shouldTriggerPortal(clientIp, req, host)) {
-            const html = this._renderPortalHtml();
+            const html = this._renderPortalHtml(targetIp);
             res.writeHead(200, {
               'Content-Type': 'text/html; charset=utf-8',
               'Cache-Control': 'no-store',
@@ -567,7 +603,8 @@ class HotspotKeepAlive {
 
         // Direct browser visit to http://192.168.137.1 or http://tv.lan -> validate & redirect to :8090!
         this.markClientValidated(clientIp);
-        res.writeHead(302, { Location: `http://${this.bindIp}:${this.appPort}${req.url || '/'}` });
+        const safePath = (parsed.pathname || '/').replace(/^\/+/, '/') + (parsed.search || '');
+        res.writeHead(302, { Location: `http://${targetIp}:${this.appPort}${safePath}` });
         res.end();
       });
 
@@ -576,20 +613,26 @@ class HotspotKeepAlive {
         this.httpActive = false;
         this.httpError = err ? `${err.code || 'ERR'}: ${err.message}` : 'HTTP bind failed';
         if (this.httpSrv === srv) this.httpSrv = null;
+        if (!err || err.code !== 'EADDRNOTAVAIL') {
+          this._httpRetryAt = Date.now() + 15000;
+        }
       });
-      srv.listen(this.httpPort, bindIp, () => {
+      srv.listen(this.httpPort, targetIp, () => {
         if (this.httpSrv !== srv) return;
         this.httpActive = true;
         this.httpError = null;
+        this._httpRetryAt = 0;
       });
     } catch (e) {
       this.httpActive = false;
       this.httpError = e.message;
+      this._httpRetryAt = Date.now() + 15000;
     }
   }
 
   _bindHttpsFastReject(bindIp) {
     if (!this.httpsPort || this.httpsSrv || this.httpsRejectActive) return;
+    if (Date.now() < this._httpsRetryAt) return;
     try {
       const srv = net.createServer((socket) => {
         // Send immediate TCP RST so Android 10–14 / Google TV parallel HTTPS probes settle in <1ms
@@ -604,31 +647,78 @@ class HotspotKeepAlive {
         } catch {}
       });
       this.httpsSrv = srv;
-      srv.on('error', () => {
+      srv.on('error', (err) => {
         this.httpsRejectActive = false;
         if (this.httpsSrv === srv) this.httpsSrv = null;
+        if (!err || err.code !== 'EADDRNOTAVAIL') {
+          this._httpsRetryAt = Date.now() + 15000;
+        }
       });
       srv.listen(this.httpsPort, bindIp, () => {
         if (this.httpsSrv !== srv) return;
         this.httpsRejectActive = true;
+        this._httpsRetryAt = 0;
       });
     } catch {
       this.httpsRejectActive = false;
+      this._httpsRetryAt = Date.now() + 15000;
     }
+  }
+
+  _teardownBoundSockets() {
+    this.dnsActive = false;
+    this.httpActive = false;
+    this.httpsRejectActive = false;
+    if (this.dnsSock) {
+      try { this.dnsSock.close(); } catch {}
+      this.dnsSock = null;
+    }
+    if (this.httpSrv) {
+      try { this.httpSrv.closeAllConnections?.(); } catch {}
+      try { this.httpSrv.close(); } catch {}
+      this.httpSrv = null;
+    }
+    if (this.httpsSrv) {
+      try { this.httpsSrv.close(); } catch {}
+      this.httpsSrv = null;
+    }
+  }
+
+  _reschedulePoll(nextMs) {
+    if (!this.running || this._lastPollMs === nextMs) return;
+    this._lastPollMs = nextMs;
+    clearInterval(this.bindTimer);
+    this.bindTimer = setInterval(() => this._ensureServersBound(), nextMs);
+    if (this.bindTimer.unref) this.bindTimer.unref();
   }
 
   _ensureServersBound() {
     if (!this.running || !this.bindIp) return;
-    if (!hasLocalIpv4(this.bindIp)) {
-      // SoftAP adapter hasn't received 192.168.137.1 yet (Windows assigns it once a client connects)
+    const ipReady = hasLocalIpv4(this.bindIp);
+    if (!ipReady) {
+      // If SoftAP IP vanished mid-session (adapter reset), tear down stale deaf sockets so we rebind cleanly!
+      if (this._hadIp) {
+        this._hadIp = false;
+        this._teardownBoundSockets();
+        this._dnsRetryAt = 0;
+        this._httpRetryAt = 0;
+        this._httpsRetryAt = 0;
+      }
       this.waitingForIp = true;
       if (!this.dnsActive) this.dnsMode = 'waiting';
+      this._reschedulePoll(this.bindPollMs);
       return;
     }
+    this._hadIp = true;
     this.waitingForIp = false;
     this._bindDns(this.bindIp);
     this._bindHttp(this.bindIp);
     this._bindHttpsFastReject(this.bindIp);
+
+    // Once bound, back off poll interval from 500ms to 5s to avoid unnecessary networkInterfaces() syscalls
+    if (this.dnsActive && this.httpActive && (!this.httpsPort || this.httpsRejectActive)) {
+      this._reschedulePoll(5000);
+    }
   }
 
   start(bindIp) {
@@ -639,9 +729,15 @@ class HotspotKeepAlive {
     this.clients.clear();
     this.dnsError = null;
     this.httpError = null;
+    this._dnsRetryAt = 0;
+    this._httpRetryAt = 0;
+    this._httpsRetryAt = 0;
+    this._hadIp = false;
+    this._lastPollMs = this.bindPollMs;
 
     this._ensureServersBound();
     this.bindTimer = setInterval(() => this._ensureServersBound(), this.bindPollMs);
+    if (this.bindTimer.unref) this.bindTimer.unref();
   }
 
   stop() {
@@ -649,27 +745,13 @@ class HotspotKeepAlive {
     clearInterval(this.bindTimer);
     this.bindTimer = null;
 
-    this.dnsActive = false;
     this.dnsMode = 'stopped';
     this.dnsError = null;
-    this.httpActive = false;
     this.httpError = null;
-    this.httpsRejectActive = false;
     this.waitingForIp = false;
+    this._hadIp = false;
     this.clients.clear();
-
-    if (this.dnsSock) {
-      try { this.dnsSock.close(); } catch {}
-      this.dnsSock = null;
-    }
-    if (this.httpSrv) {
-      try { this.httpSrv.close(); } catch {}
-      this.httpSrv = null;
-    }
-    if (this.httpsSrv) {
-      try { this.httpsSrv.close(); } catch {}
-      this.httpsSrv = null;
-    }
+    this._teardownBoundSockets();
     if (this.hostsInjected) {
       this.cleanupHostsFallback(true);
     }

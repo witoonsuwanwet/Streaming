@@ -6,26 +6,37 @@ $RootDir = Split-Path -Parent $PSScriptRoot
 $BinDir = Join-Path $RootDir "bin"
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
+$env:GOOS = "windows"
+$env:GOARCH = "amd64"
+
+function Invoke-GoBuild {
+    param([string]$WorkDir, [string]$OutFile, [string]$Target)
+    Push-Location $WorkDir
+    try {
+        & go build -ldflags "-s -w" -o $OutFile $Target
+        if ($LASTEXITCODE -ne 0) {
+            throw "go build failed for $OutFile (exit code $LASTEXITCODE)"
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
 Write-Host "======================================================"
 Write-Host "  Building Native Go Helpers for LAN Extend TV..."
 Write-Host "======================================================"
 
 Write-Host "  [1/4] Building webrtc-engine.exe..."
-Push-Location (Join-Path $RootDir "tools\webrtc-engine")
-try {
-    go build -ldflags "-s -w" -o (Join-Path $BinDir "webrtc-engine.exe") .
-} finally {
-    Pop-Location
-}
+Invoke-GoBuild (Join-Path $RootDir "tools\webrtc-engine") (Join-Path $BinDir "webrtc-engine.exe") "."
 
 Write-Host "  [2/4] Building audio-capture.exe..."
-go build -ldflags "-s -w" -o (Join-Path $BinDir "audio-capture.exe") (Join-Path $RootDir "tools\audio-capture\main.go")
+Invoke-GoBuild (Join-Path $RootDir "tools\audio-capture") (Join-Path $BinDir "audio-capture.exe") "main.go"
 
 Write-Host "  [3/4] Building input-agent.exe..."
-go build -ldflags "-s -w" -o (Join-Path $BinDir "input-agent.exe") (Join-Path $RootDir "tools\input-agent\main.go")
+Invoke-GoBuild (Join-Path $RootDir "tools\input-agent") (Join-Path $BinDir "input-agent.exe") "main.go"
 
 Write-Host "  [4/4] Building vdd-helper.exe..."
-go build -ldflags "-s -w" -o (Join-Path $BinDir "vdd-helper.exe") (Join-Path $RootDir "tools\vdd-helper\main.go")
+Invoke-GoBuild (Join-Path $RootDir "tools\vdd-helper") (Join-Path $BinDir "vdd-helper.exe") "main.go"
 
 Write-Host ""
 Write-Host "Done! All native Go helpers compiled into $BinDir"

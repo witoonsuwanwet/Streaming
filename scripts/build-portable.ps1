@@ -17,10 +17,12 @@ if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 New-Item -ItemType Directory -Force -Path $StageDir, "$StageDir\bin", "$StageDir\bin\vdd", "$StageDir\config", "$StageDir\public", "$StageDir\server", "$StageDir\scripts" | Out-Null
 
-# 2. Enforce pure ASCII + CRLF on start.bat and copy
-$batRaw = [System.IO.File]::ReadAllText((Join-Path $RootDir "start.bat"), [System.Text.Encoding]::ASCII)
+# 2. Validate pure ASCII + CRLF on start.bat and write to StageDir only (never mutate repo working tree!)
+$batRaw = [System.IO.File]::ReadAllText((Join-Path $RootDir "start.bat"), [System.Text.Encoding]::UTF8)
+if ($batRaw -match '[^\x00-\x7F]') {
+    throw "start.bat contains non-ASCII characters! Keep start.bat pure ASCII for Windows cmd.exe compatibility."
+}
 $batCrlf = $batRaw -replace "`r?`n", "`r`n"
-[System.IO.File]::WriteAllText((Join-Path $RootDir "start.bat"), $batCrlf, [System.Text.Encoding]::ASCII)
 [System.IO.File]::WriteAllText((Join-Path $StageDir "start.bat"), $batCrlf, [System.Text.Encoding]::ASCII)
 
 # 3. Copy server/ and public/
@@ -43,8 +45,10 @@ foreach ($b in $reqBins) {
     Write-Host "  [BIN] $b"
 }
 
-# 5. Bundle standalone node.exe so target PC does NOT need Node.js installed
-$nodeSrc = (Get-Command node.exe -ErrorAction Stop).Source
+# 5. Bundle standalone node.exe (resolve real process.execPath so Volta/fnm/Chocolatey shims are never packaged!)
+$nodeSrc = (& node -p "process.execPath").Trim()
+if (-not $nodeSrc -or -not (Test-Path $nodeSrc)) { throw "Could not resolve standalone node.exe via process.execPath" }
+if ((Get-Item $nodeSrc).Length -lt 20MB) { throw "Resolved node.exe ($nodeSrc) is too small — looks like a shim, not standalone node.exe!" }
 Copy-Item -Path $nodeSrc -Destination "$StageDir\bin\node.exe" -Force
 Write-Host "  [BIN] node.exe (bundled from $nodeSrc)"
 
@@ -55,13 +59,12 @@ foreach ($f in $vddFiles) {
     Write-Host "  [VDD] $($f.Name)"
 }
 
-# 7. Copy helper scripts
+# 7. Copy helper scripts (fail if any required script is missing)
 $keepScripts = @("install-vdd.ps1", "remove-vdd.ps1", "restart-vdd.ps1", "open-firewall.ps1", "offline-hotspot.ps1")
 foreach ($sc in $keepScripts) {
     $src = Join-Path $RootDir "scripts\$sc"
-    if (Test-Path $src) {
-        Copy-Item -Path $src -Destination "$StageDir\scripts\$sc" -Force
-    }
+    if (-not (Test-Path $src)) { throw "Missing required script: $src" }
+    Copy-Item -Path $src -Destination "$StageDir\scripts\$sc" -Force
 }
 
 # 8. Write clean, machine-agnostic default config/settings.json (no host-specific GUIDs!)
@@ -132,7 +135,7 @@ $cleanConfig = @'
   "hotspot": {
     "ssid": "LAN-Extend-TV",
     "password": "12345678",
-    "captivePopup": true
+    "captivePopup": false
   }
 }
 '@
@@ -173,7 +176,7 @@ $readme = @"
 
 กรณีต้องการใช้โหมด Extend (สร้างจอเสมือนหลายจอ) บนเครื่องใหม่ครั้งแรก:
 - คลิกขวาที่ scripts\install-vdd.ps1 แล้วเลือก "Run with PowerShell" (ทำครั้งเดียวต่อเครื่อง)
-  หรือดับเบิลคลิก bin\vdd\VirtualDriverControl-2.0.1-x64.exe แล้วกดติดตั้งไดรเวอร์
+  หรือดับเบิลคลิกไฟล์ติดตั้งใน bin\vdd\ (*.exe) แล้วกดติดตั้งไดรเวอร์
 - หลังจากนั้นทุกครั้งที่เปิด start.bat โหมด [1] ระบบจะสร้างจอเสมือนให้เอง และลบคืนจอหลักให้เองเมื่อปิดระบบ
 
 การควบคุมหน้าจอสตรีมฝั่ง TV:

@@ -25,6 +25,8 @@ var (
 	kernel32                      = syscall.NewLazyDLL("kernel32.dll")
 	setupapi                      = syscall.NewLazyDLL("setupapi.dll")
 	cfgmgr32                      = syscall.NewLazyDLL("cfgmgr32.dll")
+	dwmapi                        = syscall.NewLazyDLL("dwmapi.dll")
+	procDwmGetWindowAttribute     = dwmapi.NewProc("DwmGetWindowAttribute")
 	procSetProcessDpiAwarenessCtx = user32.NewProc("SetProcessDpiAwarenessContext")
 	procEnumWindows               = user32.NewProc("EnumWindows")
 	procFindWindowExW             = user32.NewProc("FindWindowExW")
@@ -104,6 +106,7 @@ const (
 	DN_STARTED                          = 0x00000008
 	DN_HAS_PROBLEM                      = 0x00000400
 	CM_PROB_DISABLED                    = 22
+	DWMWA_CLOAKED                       = 14
 )
 
 type jobObjectBasicLimitInfo struct {
@@ -288,6 +291,10 @@ func rescueWindowsToPrimary() RescueResult {
 		}
 		iconic, _, _ := procIsIconic.Call(hwnd)
 		if iconic != 0 {
+			return
+		}
+		var cloaked uint32
+		if hr, _, _ := procDwmGetWindowAttribute.Call(hwnd, DWMWA_CLOAKED, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked)); hr == 0 && cloaked != 0 {
 			return
 		}
 
@@ -485,6 +492,9 @@ const (
 )
 
 func captureRectToJpeg(x, y, sw, sh, dw, dh int, outPath string) error {
+	if sw <= 0 || sh <= 0 || dw < 16 || dh < 16 || dw > 8192 || dh > 8192 {
+		return fmt.Errorf("invalid capture dimensions: %dx%d -> %dx%d", sw, sh, dw, dh)
+	}
 	hdcScreen, _, _ := procGetDC.Call(0)
 	if hdcScreen == 0 {
 		return fmt.Errorf("GetDC failed")
@@ -544,7 +554,7 @@ func captureRectToJpeg(x, y, sw, sh, dw, dh int, outPath string) error {
 	}
 
 	_ = os.MkdirAll(filepath.Dir(outPath), 0755)
-	tmpPath := outPath + ".tmp"
+	tmpPath := fmt.Sprintf("%s.%d.tmp", outPath, os.Getpid())
 	f, err := os.Create(tmpPath)
 	if err != nil {
 		return err
@@ -723,7 +733,7 @@ func captureWindowToJpeg(hwnd uintptr, dw, dh int, outPath string) error {
 	}
 
 	_ = os.MkdirAll(filepath.Dir(outPath), 0755)
-	tmpPath := outPath + ".tmp"
+	tmpPath := fmt.Sprintf("%s.%d.tmp", outPath, os.Getpid())
 	f, err := os.Create(tmpPath)
 	if err != nil {
 		return err
@@ -1056,6 +1066,14 @@ func setVddDeviceEnabled(instanceID string, enable bool) (method string, detail 
 	if apiErr := setDeviceEnabledSetupAPI(instanceID, enable); apiErr == nil {
 		return "setupapi", "", nil
 	} else {
+		// Re-check current status first in case SetupAPI transitioned the device just as timeout fired
+		cur := findVddDevice()
+		if enable && strings.EqualFold(cur.Status, "Started") {
+			return "setupapi", "", nil
+		}
+		if !enable && strings.EqualFold(cur.Status, "Disabled") {
+			return "setupapi", "", nil
+		}
 		flag := "/disable-device"
 		if enable {
 			flag = "/enable-device"
@@ -1128,14 +1146,19 @@ const defaultVddXmlTemplate = `<?xml version="1.0" encoding="UTF-8"?>
 func writeXmlCount(count int) error {
 	_ = os.MkdirAll(filepath.Dir(VDD_XML_PATH), 0755)
 	data, err := os.ReadFile(VDD_XML_PATH)
-	re := regexp.MustCompile(`<count>\s*\d+\s*</count>`)
-	if err != nil || !re.Match(data) {
+	reScoped := regexp.MustCompile(`(?s)(<monitors\b[^>]*>.*?<count>)\s*\d+\s*(</count>)`)
+	var outBytes []byte
+	if err != nil || !reScoped.Match(data) {
 		// Fresh machine that has never created vdd_settings.xml before -> generate valid default XML!
-		content := fmt.Sprintf(defaultVddXmlTemplate, count)
-		return os.WriteFile(VDD_XML_PATH, []byte(content), 0644)
+		outBytes = []byte(fmt.Sprintf(defaultVddXmlTemplate, count))
+	} else {
+		outBytes = reScoped.ReplaceAll(data, []byte(fmt.Sprintf("${1}%d${2}", count)))
 	}
-	updated := re.ReplaceAll(data, []byte(fmt.Sprintf("<count>%d</count>", count)))
-	return os.WriteFile(VDD_XML_PATH, updated, 0644)
+	tmpPath := fmt.Sprintf("%s.%d.tmp", VDD_XML_PATH, os.Getpid())
+	if err := os.WriteFile(tmpPath, outBytes, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, VDD_XML_PATH)
 }
 
 func main() {
@@ -1224,9 +1247,27 @@ func main() {
 		}
 
 		if !strings.EqualFold(dev.Status, "Disabled") {
-			_, _, _ = setVddDeviceEnabled(dev.InstanceID, false)
+			_, disOut, disErr := setVddDeviceEnabled(dev.InstanceID, false)
+			disCheck := findVddDevice()
+			if disErr != nil && !strings.EqualFold(disCheck.Status, "Disabled") {
+				_, _ = runPsPnpAction("Disable", dev.InstanceID)
+				disCheck = findVddDevice()
+			}
+			if !strings.EqualFold(disCheck.Status, "Disabled") {
+				out := map[string]any{
+					"ok":           false,
+					"count":        n,
+					"deviceStatus": disCheck.Status,
+					"error":        fmt.Sprintf("VDD disable failed before reload (run as Administrator): %s", disOut),
+				}
+				_ = json.NewEncoder(os.Stdout).Encode(out)
+				os.Exit(1)
+			}
 			time.Sleep(700 * time.Millisecond)
 		}
+		// Measure physical monitor count while VDD is disabled so multi-monitor & headless PCs calculate targetMons accurately!
+		baseMons := getActiveMonitorCount()
+
 		method, pnpOut, pnpErr := setVddDeviceEnabled(dev.InstanceID, true)
 		mid := findVddDevice()
 		if pnpErr != nil || !strings.EqualFold(mid.Status, "Started") {
@@ -1242,7 +1283,7 @@ func main() {
 		}
 
 		// Wait up to 6s for PnP virtual monitor enumeration, and apply Windows EXTEND topology if needed
-		targetMons := 1 + n
+		targetMons := baseMons + n
 		curMons := getActiveMonitorCount()
 		for i := 0; i < 20; i++ {
 			time.Sleep(300 * time.Millisecond)
@@ -1283,12 +1324,16 @@ func main() {
 			fmt.Println(`{"ok":false,"error":"usage: thumb x y sw sh dw dh outPath"}`)
 			os.Exit(1)
 		}
-		x, _ := strconv.Atoi(os.Args[2])
-		y, _ := strconv.Atoi(os.Args[3])
-		sw, _ := strconv.Atoi(os.Args[4])
-		sh, _ := strconv.Atoi(os.Args[5])
-		dw, _ := strconv.Atoi(os.Args[6])
-		dh, _ := strconv.Atoi(os.Args[7])
+		x, e1 := strconv.Atoi(os.Args[2])
+		y, e2 := strconv.Atoi(os.Args[3])
+		sw, e3 := strconv.Atoi(os.Args[4])
+		sh, e4 := strconv.Atoi(os.Args[5])
+		dw, e5 := strconv.Atoi(os.Args[6])
+		dh, e6 := strconv.Atoi(os.Args[7])
+		if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil {
+			fmt.Println(`{"ok":false,"error":"invalid numeric thumb arguments"}`)
+			os.Exit(1)
+		}
 		outPath := os.Args[8]
 		err := captureRectToJpeg(x, y, sw, sh, dw, dh, outPath)
 		if err != nil {
@@ -1337,7 +1382,7 @@ func main() {
 		}
 
 	default:
-		fmt.Printf(`{"ok":false,"error":"unknown action %s"}`+"\n", action)
+		fmt.Printf(`{"ok":false,"error":"unknown action %s"}`+"\n", strings.ReplaceAll(action, `"`, `\"`))
 		os.Exit(1)
 	}
 }

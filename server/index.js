@@ -3,6 +3,7 @@
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
+const { spawn } = require('child_process');
 const { URL } = require('url');
 const { getLanAddresses, getPrimaryLanIp } = require('./network');
 const StreamManager = require('./stream-manager');
@@ -38,14 +39,32 @@ function loadSettings() {
 }
 
 function saveSettings(settings) {
-  fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2), 'utf8');
+  const tmpPath = `${SETTINGS_PATH}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(settings, null, 2), 'utf8');
+  fs.renameSync(tmpPath, SETTINGS_PATH);
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = 64 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    req.on('data', (c) => chunks.push(c));
+    let total = 0;
+    let settled = false;
+    req.on('data', (c) => {
+      if (settled) return;
+      total += c.length;
+      if (total > maxBytes) {
+        settled = true;
+        const err = new Error('Request payload too large');
+        err.statusCode = 413;
+        req.resume();
+        reject(err);
+        return;
+      }
+      chunks.push(c);
+    });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       try {
         const text = Buffer.concat(chunks).toString('utf8');
         resolve(text ? JSON.parse(text) : {});
@@ -53,11 +72,16 @@ function readJsonBody(req) {
         reject(e);
       }
     });
-    req.on('error', reject);
+    req.on('error', (e) => {
+      if (settled) return;
+      settled = true;
+      reject(e);
+    });
   });
 }
 
 function sendJson(res, status, data) {
+  if (res.writableEnded || res.headersSent) return;
   const body = JSON.stringify(data);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -66,25 +90,84 @@ function sendJson(res, status, data) {
   res.end(body);
 }
 
-function serveStaticFile(res, filePath) {
-  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+async function serveStaticFile(req, res, filePath) {
+  const resolved = path.resolve(filePath);
+  const publicPrefix = PUBLIC_DIR.endsWith(path.sep) ? PUBLIC_DIR : PUBLIC_DIR + path.sep;
+  if (resolved !== PUBLIC_DIR && !resolved.startsWith(publicPrefix)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Forbidden');
+    return;
+  }
+  let st;
+  try {
+    st = await fs.promises.stat(resolved);
+  } catch {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found');
     return;
   }
-  const ext = path.extname(filePath).toLowerCase();
-  res.writeHead(200, {
+  if (!st.isFile()) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+    return;
+  }
+  const ext = path.extname(resolved).toLowerCase();
+  const headers = {
     'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+    'Content-Length': st.size,
     'Cache-Control': 'no-store, no-cache, must-revalidate',
     Pragma: 'no-cache',
+  };
+  if (ext === '.svg') {
+    headers['Content-Security-Policy'] = "default-src 'none'; sandbox";
+  }
+  res.writeHead(200, headers);
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  const stream = fs.createReadStream(resolved);
+  stream.on('error', () => {
+    if (!res.writableEnded) {
+      try { res.end(); } catch {}
+    }
   });
-  fs.createReadStream(filePath).pipe(res);
+  res.on('close', () => {
+    if (!stream.destroyed) stream.destroy();
+  });
+  stream.pipe(res);
 }
 
+const WHEP_PATH_RE = /^\/(tv\d+|mirror|audio)\/whep(?:\/[A-Za-z0-9._-]+)?$/;
+const MAX_WHEP_BODY_BYTES = 256 * 1024;
+
 function proxyWhep(req, res, targetPath, webrtcHttpPort) {
+  const cleanTarget = targetPath.split('?')[0];
+  if (!WHEP_PATH_RE.test(cleanTarget)) {
+    sendJson(res, 403, { error: 'Forbidden WHEP path' });
+    return;
+  }
   const chunks = [];
-  req.on('data', (c) => chunks.push(c));
+  let total = 0;
+  let aborted = false;
+
+  req.on('error', () => {
+    aborted = true;
+    if (!res.writableEnded) { try { res.end(); } catch {} }
+  });
+  req.on('data', (c) => {
+    if (aborted) return;
+    total += c.length;
+    if (total > MAX_WHEP_BODY_BYTES) {
+      aborted = true;
+      sendJson(res, 413, { error: 'SDP offer too large' });
+      req.resume();
+      return;
+    }
+    chunks.push(c);
+  });
   req.on('end', () => {
+    if (aborted) return;
     const body = Buffer.concat(chunks);
     const headers = {};
     if (req.headers['content-type']) headers['content-type'] = req.headers['content-type'];
@@ -96,6 +179,7 @@ function proxyWhep(req, res, targetPath, webrtcHttpPort) {
         port: webrtcHttpPort,
         path: targetPath,
         method: req.method,
+        timeout: 10000,
         headers,
       },
       (proxyRes) => {
@@ -103,13 +187,28 @@ function proxyWhep(req, res, targetPath, webrtcHttpPort) {
         if (outHeaders.location && outHeaders.location.startsWith('/')) {
           outHeaders.location = `/whep${outHeaders.location}`;
         }
-        res.writeHead(proxyRes.statusCode || 502, outHeaders);
+        if (!res.headersSent) {
+          res.writeHead(proxyRes.statusCode || 502, outHeaders);
+        }
+        proxyRes.on('error', () => {
+          if (!res.writableEnded) { try { res.end(); } catch {} }
+        });
         proxyRes.pipe(res);
       }
     );
 
+    res.on('close', () => {
+      if (!proxyReq.destroyed) proxyReq.destroy();
+    });
+    proxyReq.on('timeout', () => {
+      proxyReq.destroy(new Error('WHEP backend timeout'));
+    });
     proxyReq.on('error', (err) => {
-      sendJson(res, 502, { error: `MediaMTX WHEP proxy error: ${err.message}` });
+      if (!res.headersSent) {
+        sendJson(res, 502, { error: `WebRTC Engine WHEP proxy error: ${err.message}` });
+      } else if (!res.writableEnded) {
+        try { res.end(); } catch {}
+      }
     });
 
     if (body.length > 0) proxyReq.write(body);
@@ -122,6 +221,44 @@ function getClientIp(req) {
   return raw.replace(/^::ffff:/, '');
 }
 
+function isLoopbackClient(req) {
+  const ip = getClientIp(req);
+  return ip === '127.0.0.1' || ip === '::1';
+}
+
+const VALID_ENCODERS = new Set(['auto', 'h264_nvenc', 'h264_qsv', 'h264_amf', 'libx264']);
+const VALID_PROFILES = new Set(['baseline', 'main', 'high']);
+const VALID_CAPTURE_MODES = new Set(['auto', 'ddagrab', 'ddagrab_qsv', 'gdigrab', 'gdigrab_window', 'test']);
+const VALID_NETWORK_MODES = new Set(['auto', 'ethernet', 'wifi', 'hotspot', 'event']);
+
+function clampInt(val, min, max) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+const PUBLIC_EXTERNAL_STATIC = new Set([
+  '/tv.js',
+  '/tv.css',
+  '/qr.js',
+  '/standby-logo.png',
+  '/standby-logo-custom.png',
+  '/standby-logo-custom.jpg',
+  '/standby-logo-custom.webp',
+  '/favicon.ico',
+]);
+
+function isExternalAllowedPath(normPath) {
+  if (normPath === '/' || normPath === '/mirror' || /^\/tv\d+$/.test(normPath)) return true;
+  if (PUBLIC_EXTERNAL_STATIC.has(normPath)) return true;
+  if (normPath === '/api/status' || normPath === '/api/tunnel/auth') return true;
+  if (normPath === '/api/locks/release') return true;
+  if (/^\/api\/locks\/tv\d+\/(acquire|heartbeat)$/.test(normPath)) return true;
+  if (/^\/api\/thumb\/(tv\d+|mirror)$/.test(normPath)) return true;
+  if (/^\/whep\/(tv\d+|mirror|audio)\/whep(?:\/[a-z0-9._-]+)?$/.test(normPath)) return true;
+  return false;
+}
+
 async function main() {
   const settings = loadSettings();
   const manager = new StreamManager({ rootDir: ROOT_DIR, settings });
@@ -129,6 +266,7 @@ async function main() {
   const mseBridge = new MseBridge({
     ffmpegPath: manager.ffmpegPath,
     webrtcHttpPort: settings.webrtcHttpPort,
+    isAudioEnabled: () => settings.audioEnabled !== false,
   });
   const inputBridge = new InputBridge({ rootDir: ROOT_DIR, manager, lockManager });
   const tvCaster = new TvCaster({
@@ -141,10 +279,22 @@ async function main() {
     tvCaster.webrtcHttpPort = httpPort;
   };
   const vdd = new VddController({ rootDir: ROOT_DIR });
-  const tunnel = new TunnelManager({ rootDir: ROOT_DIR, httpPort: settings.httpPort });
+  const tunnel = new TunnelManager({
+    rootDir: ROOT_DIR,
+    httpPort: settings.httpPort,
+    onStatusChange: (active) => manager.setTunnelActive(active),
+  });
   const hotspot = new HotspotManager({ rootDir: ROOT_DIR, httpPort: settings.httpPort, settings });
   const mdns = new MdnsResponder({ appPort: settings.httpPort });
   let cachedVddStatus = await vdd.getStatus();
+
+  // Serialize display/VDD/screen-list mutating operations so concurrent admin clicks never corrupt settings
+  let mutationChain = Promise.resolve();
+  const runSerialized = (fn) => {
+    const p = mutationChain.then(fn, fn);
+    mutationChain = p.catch(() => {});
+    return p;
+  };
 
   const modeArg = process.argv.find((a) => a.startsWith('--mode='));
   let runtimeMode = (modeArg && modeArg.split('=')[1] === 'duplicate') ? 'duplicate' : 'extend';
@@ -152,6 +302,7 @@ async function main() {
   const startTunnelOnBoot = Boolean(tunnelArg && (tunnelArg.split('=')[1] === '1' || tunnelArg.split('=')[1] === 'true'));
   const hotspotArg = process.argv.find((a) => a.startsWith('--hotspot='));
   const startHotspotOnBoot = Boolean(hotspotArg && (hotspotArg.split('=')[1] === '1' || hotspotArg.split('=')[1] === 'true'));
+  const openAdminOnBoot = process.argv.includes('--open-admin');
 
   console.log('======================================================');
   console.log('  LAN Extend TV — Ultra-Low Latency Offline Streamer');
@@ -276,8 +427,19 @@ async function main() {
   };
 
   const server = http.createServer(async (req, res) => {
-    const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-    const pathname = parsedUrl.pathname;
+    try {
+    if (req.socket && typeof req.socket.setNoDelay === 'function') {
+      req.socket.setNoDelay(true);
+    }
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    } catch {
+      sendJson(res, 400, { error: 'Invalid request URL' });
+      return;
+    }
+    const pathname = path.posix.normalize(parsedUrl.pathname || '/');
+    const normLower = pathname.toLowerCase();
     const isExternal = tunnel.isExternalRequest(req);
 
     // If a LAN/Hotspot client reaches the app directly on :8090, immediately mark it validated
@@ -286,46 +448,31 @@ async function main() {
       hotspot.markClientValidated(getClientIp(req));
     }
 
-    // ===== Cloudflare Tunnel Security Guard =====
-    // 1. Admin & Host-Control endpoints are STRICTLY blocked over public Cloudflare Tunnel (LAN/localhost only!)
+    // ===== Cloudflare Tunnel Security Guard (Strict Allowlist!) =====
     if (isExternal) {
-      const isBlockedAdmin =
-        pathname === '/admin' ||
-        pathname.startsWith('/admin.') ||
-        pathname.startsWith('/internal/') ||
-        pathname.startsWith('/api/vdd/') ||
-        pathname.startsWith('/api/system/') ||
-        pathname === '/api/mode' ||
-        pathname === '/api/global' ||
-        pathname === '/api/audio' ||
-        pathname.startsWith('/api/duplicate') ||
-        pathname.startsWith('/api/screens') ||
-        pathname.startsWith('/api/displays/') ||
-        pathname.startsWith('/api/windows') ||
-        pathname.startsWith('/api/mixer') ||
-        pathname.startsWith('/api/standby') ||
-        pathname.startsWith('/api/tvs/') ||
-        pathname === '/api/tunnel/start' ||
-        pathname === '/api/tunnel/stop' ||
-        pathname === '/api/tunnel/pin' ||
-        pathname.startsWith('/api/hotspot/');
-
-      if (isBlockedAdmin) {
+      if (!isExternalAllowedPath(normLower)) {
         sendJson(res, 403, { error: 'Admin panel is restricted to local LAN / Host PC only' });
         return;
       }
 
-      // 2. PIN login endpoint for external viewers
-      if (pathname === '/api/tunnel/auth' && req.method === 'POST') {
+      // 2. PIN login endpoint for external viewers (with brute-force rate limiting)
+      if (normLower === '/api/tunnel/auth' && req.method === 'POST') {
         try {
-          const body = await readJsonBody(req);
+          const limit = tunnel.checkPinRateLimit(req);
+          if (!limit.allowed) {
+            sendJson(res, 429, { ok: false, error: `ลองใส่รหัสผิดเกินกำหนด กรุณารออีก ${limit.retryAfterSec} วินาที` });
+            return;
+          }
+          const body = await readJsonBody(req, 4096);
           if (tunnel.verifyPin(body.pin)) {
+            tunnel.recordPinResult(req, true);
             res.writeHead(200, {
               'Content-Type': 'application/json; charset=utf-8',
-              'Set-Cookie': tunnel.getAuthCookieHeader(),
+              'Set-Cookie': tunnel.getAuthCookieHeader(req),
             });
             res.end(JSON.stringify({ ok: true }));
           } else {
+            tunnel.recordPinResult(req, false);
             sendJson(res, 401, { ok: false, error: 'รหัส PIN ไม่ถูกต้อง' });
           }
         } catch {
@@ -335,17 +482,9 @@ async function main() {
       }
 
       // 3. Require PIN cookie (or ?pin=XXXX on URL) for external tunnel access
-      const isPublicStatic =
-        pathname.endsWith('.css') ||
-        pathname.endsWith('.js') ||
-        pathname.endsWith('.png') ||
-        pathname.endsWith('.jpg') ||
-        pathname.endsWith('.jpeg') ||
-        pathname.endsWith('.webp') ||
-        pathname.endsWith('.svg') ||
-        pathname === '/favicon.ico';
+      const isPublicStatic = PUBLIC_EXTERNAL_STATIC.has(normLower);
       if (!isPublicStatic && !tunnel.isAuthenticated(req, parsedUrl)) {
-        if (pathname.startsWith('/api/') || pathname.startsWith('/whep/')) {
+        if (normLower.startsWith('/api/') || normLower.startsWith('/whep/')) {
           sendJson(res, 401, { error: 'PIN required' });
         } else {
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -355,22 +494,29 @@ async function main() {
       }
       // If authenticated via ?pin=XXXX query param, set cookie and redirect cleanly without ?pin in URL
       if (parsedUrl.searchParams.has('pin') && tunnel.verifyPin(parsedUrl.searchParams.get('pin'))) {
+        const safeRedirect = /^\/(?!\/)/.test(pathname) ? pathname : '/';
         res.writeHead(302, {
-          'Set-Cookie': tunnel.getAuthCookieHeader(),
-          Location: pathname || '/',
+          'Set-Cookie': tunnel.getAuthCookieHeader(req),
+          Location: safeRedirect,
         });
         res.end();
         return;
       }
     }
 
-    // Internal callbacks from Direct Pion WebRTC Engine for True On-Demand Encoding
+    // Internal callbacks from Direct Pion WebRTC Engine (loopback only!)
     const viewerEvtMatch = pathname.match(/^\/internal\/(viewer-join|viewer-leave)\/(tv\d+|mirror)$/);
     if (viewerEvtMatch && req.method === 'POST') {
+      if (!isLoopbackClient(req) || isExternal) {
+        sendJson(res, 403, { error: 'Forbidden' });
+        return;
+      }
       const evt = viewerEvtMatch[1];
       const screenId = viewerEvtMatch[2];
-      if (evt === 'viewer-join') manager.onViewerJoin(screenId);
-      else manager.onViewerLeave(screenId);
+      const rawCount = parsedUrl.searchParams.get('count');
+      const authCount = rawCount !== null && /^\d+$/.test(rawCount) ? Number(rawCount) : null;
+      if (evt === 'viewer-join') manager.onViewerJoin(screenId, authCount);
+      else manager.onViewerLeave(screenId, authCount);
       sendJson(res, 200, { ok: true });
       return;
     }
@@ -385,21 +531,36 @@ async function main() {
     // 2. REST API
     if (pathname === '/api/status' && req.method === 'GET') {
       const status = manager.getStatus();
-      const browserTvs = tvCaster.getBrowserTvs();
+      const rawBrowserTvs = tvCaster.getBrowserTvs();
+      const redactLock = (lk) => {
+        if (!lk) return null;
+        if (!isExternal) return lk;
+        return { screenId: lk.screenId, deviceLabel: lk.deviceLabel, uptimeSec: lk.uptimeSec };
+      };
       status.screens.forEach((s) => {
         s.mseViewers = mseBridge.getViewerCount(s.id);
-        s.lock = lockManager.getLock(s.id);
+        s.lock = redactLock(lockManager.getLock(s.id));
       });
       if (status.duplicate) {
         status.duplicate.mseViewers = mseBridge.getViewerCount('mirror');
-        const presenceMirrorCount = browserTvs.filter((t) => t.screenId === 'mirror').length;
+        const presenceMirrorCount = rawBrowserTvs.filter((t) => t.currentScreen === 'mirror').length;
         status.duplicate.connectedDevices = Math.max(
           presenceMirrorCount,
           status.duplicate.viewers || 0,
           status.duplicate.mseViewers || 0
         );
       }
+      const allLocks = lockManager.getAllLocks();
+      const exposedLocks = isExternal
+        ? Object.fromEntries(Object.entries(allLocks).map(([k, v]) => [k, redactLock(v)]))
+        : allLocks;
+      const exposedBrowserTvs = isExternal
+        ? rawBrowserTvs.map((t) => ({ deviceLabel: t.deviceLabel, currentScreen: t.currentScreen, uptimeSec: t.uptimeSec }))
+        : rawBrowserTvs;
+
       const hotspotState = hotspot.getStatus();
+      const lanAddrs = getLanAddresses();
+      const mdnsStatus = mdns.getStatus();
       const primaryIp = (hotspotState.status === 'running' && hotspotState.ip) ? hotspotState.ip : getPrimaryLanIp();
       sendJson(res, 200, {
         ...status,
@@ -410,20 +571,20 @@ async function main() {
           autoCleanupVddOnExit: settings.autoCleanupVddOnExit !== false,
           startupVirtualCount: Math.max(0, Math.min(10, Number(settings.startupVirtualCount) || 0)),
         },
-        locks: lockManager.getAllLocks(),
-        browserTvs,
-        discoveredTvs: tvCaster.getDiscoveredTvs(),
+        locks: exposedLocks,
+        browserTvs: exposedBrowserTvs,
+        discoveredTvs: isExternal ? [] : tvCaster.getDiscoveredTvs(),
         remoteInputEnabled: inputBridge.enabled,
         tunnel: isExternal ? { status: tunnel.status } : tunnel.getStatus(),
         hotspot: isExternal ? { status: hotspot.status } : hotspotState,
-        mdns: isExternal ? null : mdns.getStatus(),
+        mdns: isExternal ? null : mdnsStatus,
         network: {
           primaryIp,
-          addresses: getLanAddresses(),
+          addresses: isExternal ? [] : lanAddrs,
           httpPort: settings.httpPort,
           tvUrl: `http://${primaryIp}:${settings.httpPort}`,
           mdnsUrl: `http://tv.local:${settings.httpPort}`,
-          mdnsShortUrl: (mdns.getStatus().port80Active || hotspotState.status === 'running') ? 'http://tv.local' : null,
+          mdnsShortUrl: (mdnsStatus.port80Active || hotspotState.status === 'running') ? 'http://tv.local' : null,
           mirrorUrl: `http://${primaryIp}:${settings.httpPort}/mirror`,
           adminUrl: `http://localhost:${settings.httpPort}/admin`,
         },
@@ -447,13 +608,17 @@ async function main() {
     if (lockMatch && req.method === 'POST') {
       const screenId = lockMatch[1];
       const action = lockMatch[2];
+      if (!settings.screens.some((s) => s.id === screenId)) {
+        sendJson(res, 404, { ok: false, error: 'Screen not found' });
+        return;
+      }
       try {
         const body = await readJsonBody(req);
         if (action === 'acquire') {
           const result = lockManager.acquire(screenId, {
-            sessionId: body.sessionId,
+            sessionId: typeof body.sessionId === 'string' ? body.sessionId.slice(0, 80) : '',
             clientIp: getClientIp(req),
-            deviceLabel: typeof body.deviceLabel === 'string' ? body.deviceLabel.slice(0, 40) : 'Browser',
+            deviceLabel: typeof body.deviceLabel === 'string' ? body.deviceLabel.trim().slice(0, 40) : 'Browser',
           });
           sendJson(res, result.ok ? 200 : 409, result);
           return;
@@ -470,7 +635,7 @@ async function main() {
           return;
         }
       } catch (e) {
-        sendJson(res, 400, { error: e.message });
+        sendJson(res, e.statusCode || 400, { error: e.message });
       }
       return;
     }
@@ -590,7 +755,13 @@ async function main() {
     if (pathname === '/api/tvs/dlna-cast' && req.method === 'POST') {
       try {
         const body = await readJsonBody(req);
-        let targetScreenId = body.screenId || null;
+        let targetScreenId = typeof body.screenId === 'string' && /^(tv\d+|mirror)$/.test(body.screenId)
+          ? body.screenId
+          : null;
+        if (body.screenId && !targetScreenId) {
+          sendJson(res, 400, { ok: false, error: 'Invalid screenId' });
+          return;
+        }
 
         const inlineSource = body.source || (body.sourceType ? body : null);
         if (inlineSource && (inlineSource.sourceType === 'display' || inlineSource.sourceType === 'window')) {
@@ -630,7 +801,7 @@ async function main() {
     }
 
     const castTsMatch = pathname.match(/^\/cast\/(tv\d+|mirror)\.ts$/);
-    if (castTsMatch && req.method === 'GET') {
+    if (castTsMatch && (req.method === 'GET' || req.method === 'HEAD')) {
       tvCaster.serveHttpTsStream(req, res, castTsMatch[1]);
       return;
     }
@@ -703,41 +874,42 @@ async function main() {
     if (pathname === '/api/vdd/set-count' && req.method === 'POST') {
       try {
         const body = await readJsonBody(req);
-        const targetCount = Math.max(0, Math.min(10, Number(body.count) || 0));
-        if (targetCount === 0) {
-          // Stop all running streams before tearing down virtual displays
-          for (const s of settings.screens) {
-            s.enabled = false;
-            manager.stopScreen(s.id);
-          }
-          saveSettings(settings);
-        }
-        const resVdd = await vdd.setVirtualCount(targetCount);
-        cachedVddStatus = await vdd.getStatus();
-        const displays = await manager.refreshDisplays();
-
-        // Optionally auto-map extended displays to TVs
-        if (body.autoAssign && targetCount > 0) {
-          const extended = displays.filter((d) => !d.primary);
-          settings.screens.forEach((s, i) => {
-            if (extended[i]) {
-              s.displayIndex = extended[i].index;
-              s.width = extended[i].width;
-              s.height = extended[i].height;
-              s.enabled = true;
-            } else {
+        const result = await runSerialized(async () => {
+          const targetCount = Math.max(0, Math.min(10, Number(body.count) || 0));
+          if (targetCount === 0) {
+            for (const s of settings.screens) {
               s.enabled = false;
               manager.stopScreen(s.id);
             }
-          });
-          saveSettings(settings);
-          for (const s of settings.screens) {
-            if (s.enabled) manager.startScreen(s.id);
+            saveSettings(settings);
           }
-        }
-        sendJson(res, resVdd.ok ? 200 : 500, { ...resVdd, vdd: cachedVddStatus, displays });
+          const resVdd = await vdd.setVirtualCount(targetCount);
+          cachedVddStatus = await vdd.getStatus();
+          const displays = await manager.refreshDisplays();
+
+          if (body.autoAssign && targetCount > 0) {
+            const extended = displays.filter((d) => !d.primary);
+            settings.screens.forEach((s, i) => {
+              if (extended[i]) {
+                s.displayIndex = extended[i].index;
+                s.width = extended[i].width;
+                s.height = extended[i].height;
+                s.enabled = true;
+              } else {
+                s.enabled = false;
+                manager.stopScreen(s.id);
+              }
+            });
+            saveSettings(settings);
+            for (const s of settings.screens) {
+              if (s.enabled) manager.startScreen(s.id);
+            }
+          }
+          return { resVdd, displays };
+        });
+        sendJson(res, result.resVdd.ok ? 200 : 500, { ...result.resVdd, vdd: cachedVddStatus, displays: result.displays });
       } catch (e) {
-        sendJson(res, 400, { ok: false, error: e.message });
+        sendJson(res, e.statusCode || 400, { ok: false, error: e.message });
       }
       return;
     }
@@ -953,7 +1125,7 @@ async function main() {
 
     if (pathname === '/api/standby/config' && req.method === 'POST') {
       try {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, 7 * 1024 * 1024);
         const st = manager.getStandbyConfig();
         if (typeof body.title === 'string') st.title = body.title.trim().slice(0, 120);
         if (typeof body.subtitle === 'string') st.subtitle = body.subtitle.trim().slice(0, 160);
@@ -964,12 +1136,12 @@ async function main() {
           st.logoUrl = '/standby-logo.png';
           st.logoUpdatedAt = Date.now();
         } else if (typeof body.logoDataUrl === 'string' && body.logoDataUrl.startsWith('data:image/')) {
-          const m = body.logoDataUrl.match(/^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,([A-Za-z0-9+/=\r\n]+)$/);
+          const m = body.logoDataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\r\n]+)$/);
           if (!m) {
-            sendJson(res, 400, { ok: false, error: 'รองรับเฉพาะไฟล์รูปภาพ PNG / JPG / WebP / SVG' });
+            sendJson(res, 400, { ok: false, error: 'รองรับเฉพาะไฟล์รูปภาพ PNG / JPG / WebP' });
             return;
           }
-          const extMap = { png: '.png', jpeg: '.jpg', jpg: '.jpg', webp: '.webp', 'svg+xml': '.svg' };
+          const extMap = { png: '.png', jpeg: '.jpg', jpg: '.jpg', webp: '.webp' };
           const ext = extMap[m[1]] || '.png';
           const buf = Buffer.from(m[2], 'base64');
           if (buf.length > 5 * 1024 * 1024) {
@@ -977,7 +1149,7 @@ async function main() {
             return;
           }
           const customName = `standby-logo-custom${ext}`;
-          fs.writeFileSync(path.join(PUBLIC_DIR, customName), buf);
+          await fs.promises.writeFile(path.join(PUBLIC_DIR, customName), buf);
           st.logoUrl = `/${customName}`;
           st.logoUpdatedAt = Date.now();
         }
@@ -986,7 +1158,7 @@ async function main() {
         tvCaster.broadcastJson({ type: 'standby-config', standbyConfig: st });
         sendJson(res, 200, { ok: true, standby: st });
       } catch (e) {
-        sendJson(res, 400, { ok: false, error: e.message });
+        sendJson(res, e.statusCode || 400, { ok: false, error: e.message });
       }
       return;
     }
@@ -994,18 +1166,20 @@ async function main() {
     if (pathname === '/api/settings/global' && req.method === 'POST') {
       try {
         const body = await readJsonBody(req);
-        if (body.encoder) settings.encoder = body.encoder;
-        if (body.h264Profile) settings.h264Profile = body.h264Profile;
+        if (typeof body.encoder === 'string' && VALID_ENCODERS.has(body.encoder)) settings.encoder = body.encoder;
+        if (typeof body.h264Profile === 'string' && VALID_PROFILES.has(body.h264Profile)) settings.h264Profile = body.h264Profile;
         if (typeof body.autoQuality === 'boolean') {
           settings.autoQuality = body.autoQuality;
           if (body.autoQuality) {
             settings.screens.forEach((s) => { s.manualQuality = false; });
+            const dupCfg = manager.getDuplicateConfig();
+            if (dupCfg) dupCfg.manualQuality = false;
           }
         }
         if (typeof body.onDemandEncoding === 'boolean') {
           settings.onDemandEncoding = body.onDemandEncoding;
         }
-        if (typeof body.networkMode === 'string') {
+        if (typeof body.networkMode === 'string' && VALID_NETWORK_MODES.has(body.networkMode)) {
           settings.networkMode = body.networkMode;
           manager.syncPlayoutDelay();
         }
@@ -1016,9 +1190,13 @@ async function main() {
         for (const s of settings.screens) {
           if (s.enabled) manager.startScreen(s.id);
         }
+        const dupCfg = manager.getDuplicateConfig();
+        if (dupCfg && dupCfg.enabled) {
+          manager.startScreen('mirror');
+        }
         sendJson(res, 200, { ok: true });
       } catch (e) {
-        sendJson(res, 400, { error: e.message });
+        sendJson(res, e.statusCode || 400, { error: e.message });
       }
       return;
     }
@@ -1027,56 +1205,58 @@ async function main() {
     if (pathname === '/api/screens' && req.method === 'POST') {
       try {
         const body = await readJsonBody(req);
-        let displays = await manager.refreshDisplays();
-        const usedNums = new Set(
-          settings.screens.map((s) => {
-            const m = s.id.match(/^tv(\d+)$/);
-            return m ? Number(m[1]) : 0;
-          })
-        );
-        let nextNum = 1;
-        while (usedNums.has(nextNum)) nextNum++;
-        const newId = `tv${nextNum}`;
+        const out = await runSerialized(async () => {
+          let displays = await manager.refreshDisplays();
+          const usedNums = new Set(
+            settings.screens.map((s) => {
+              const m = s.id.match(/^tv(\d+)$/);
+              return m ? Number(m[1]) : 0;
+            })
+          );
+          let nextNum = 1;
+          while (usedNums.has(nextNum)) nextNum++;
+          const newId = `tv${nextNum}`;
 
-        // If autoSyncVdd is ON and VDD device is installed, automatically create another virtual display if needed
-        const targetTvCount = settings.screens.length + 1;
-        cachedVddStatus = await vdd.getStatus();
-        const currentExtended = displays.filter((d) => !d.primary).length;
-        if (settings.autoSyncVdd !== false && cachedVddStatus.deviceFound && currentExtended < targetTvCount) {
-          await vdd.setVirtualCount(targetTvCount);
+          const targetTvCount = settings.screens.length + 1;
           cachedVddStatus = await vdd.getStatus();
-          displays = await manager.refreshDisplays();
-        }
+          const currentExtended = displays.filter((d) => !d.primary).length;
+          if (settings.autoSyncVdd !== false && cachedVddStatus.deviceFound && currentExtended < targetTvCount) {
+            await vdd.setVirtualCount(targetTvCount);
+            cachedVddStatus = await vdd.getStatus();
+            displays = await manager.refreshDisplays();
+          }
 
-        const usedDisplays = new Set(settings.screens.map((s) => Number(s.displayIndex)));
-        const freeExt = displays.find((d) => !d.primary && !usedDisplays.has(d.index));
-        const fallbackExt = displays.find((d) => !d.primary);
-        const chosenDisp = freeExt || fallbackExt || displays[0] || { index: 0, width: 1920, height: 1080 };
+          const usedDisplays = new Set(settings.screens.map((s) => Number(s.displayIndex)));
+          const freeExt = displays.find((d) => !d.primary && !usedDisplays.has(d.index));
+          const fallbackExt = displays.find((d) => !d.primary);
+          const chosenDisp = freeExt || fallbackExt || displays[0] || { index: 0, width: 1920, height: 1080 };
 
-        const newScreen = {
-          id: newId,
-          name: (typeof body.name === 'string' && body.name.trim()) ? body.name.trim().slice(0, 32) : `TV ${nextNum}`,
-          enabled: body.enabled !== false,
-          sourceType: body.sourceType === 'window' ? 'window' : 'display',
-          displayIndex: typeof body.displayIndex === 'number' ? body.displayIndex : chosenDisp.index,
-          windowHwnd: typeof body.windowHwnd === 'string' ? body.windowHwnd.trim() : '',
-          windowTitle: typeof body.windowTitle === 'string' ? body.windowTitle.trim().slice(0, 160) : '',
-          windowProcess: typeof body.windowProcess === 'string' ? body.windowProcess.trim().slice(0, 80) : '',
-          captureMode: body.captureMode || 'auto',
-          width: Number(body.width) || chosenDisp.width || 1920,
-          height: Number(body.height) || chosenDisp.height || 1080,
-          fps: Number(body.fps) || 60,
-          bitrateKbps: Number(body.bitrateKbps) || 5000,
-        };
+          const newScreen = {
+            id: newId,
+            name: (typeof body.name === 'string' && body.name.trim()) ? body.name.trim().slice(0, 32) : `TV ${nextNum}`,
+            enabled: body.enabled !== false,
+            sourceType: 'display',
+            displayIndex: clampInt(body.displayIndex, 0, Math.max(0, displays.length - 1)) ?? chosenDisp.index,
+            windowHwnd: '',
+            windowTitle: '',
+            windowProcess: '',
+            captureMode: VALID_CAPTURE_MODES.has(body.captureMode) ? body.captureMode : 'auto',
+            width: clampInt(body.width, 320, 7680) || chosenDisp.width || 1920,
+            height: clampInt(body.height, 240, 4320) || chosenDisp.height || 1080,
+            fps: clampInt(body.fps, 5, 120) || 60,
+            bitrateKbps: clampInt(body.bitrateKbps, 500, 50000) || 5000,
+          };
 
-        settings.screens.push(newScreen);
-        saveSettings(settings);
-        if (newScreen.enabled) {
-          manager.startScreen(newId);
-        }
-        sendJson(res, 200, { ok: true, screen: newScreen, displays, vdd: cachedVddStatus });
+          settings.screens.push(newScreen);
+          saveSettings(settings);
+          if (newScreen.enabled) {
+            manager.startScreen(newId);
+          }
+          return { screen: newScreen, displays };
+        });
+        sendJson(res, 200, { ok: true, screen: out.screen, displays: out.displays, vdd: cachedVddStatus });
       } catch (e) {
-        sendJson(res, 400, { error: e.message });
+        sendJson(res, e.statusCode || 400, { error: e.message });
       }
       return;
     }
@@ -1112,29 +1292,44 @@ async function main() {
     const deleteScreenMatch = pathname.match(/^\/api\/screens\/(tv\d+)$/);
     if (deleteScreenMatch && req.method === 'DELETE') {
       const screenId = deleteScreenMatch[1];
-      if (settings.screens.length <= 1) {
-        sendJson(res, 400, { error: 'ต้องเหลือจอ TV อย่างน้อย 1 จอ' });
-        return;
-      }
-      const idx = settings.screens.findIndex((s) => s.id === screenId);
-      if (idx === -1) {
-        sendJson(res, 404, { error: 'Screen not found' });
-        return;
-      }
-      manager.stopScreen(screenId);
-      lockManager.forceUnlock(screenId);
-      inputBridge.disconnectScreen(screenId);
-      settings.screens.splice(idx, 1);
-      saveSettings(settings);
+      const delRes = await runSerialized(async () => {
+        if (settings.screens.length <= 1) {
+          return { status: 400, body: { error: 'ต้องเหลือจอ TV อย่างน้อย 1 จอ' } };
+        }
+        const idx = settings.screens.findIndex((s) => s.id === screenId);
+        if (idx === -1) {
+          return { status: 404, body: { error: 'Screen not found' } };
+        }
+        manager.stopScreen(screenId);
+        lockManager.cleanupScreen(screenId);
+        inputBridge.disconnectScreen(screenId);
+        settings.screens.splice(idx, 1);
+        saveSettings(settings);
 
-      // If autoSyncVdd is ON, rescue any windows and shrink virtual displays to match remaining TVs
-      cachedVddStatus = await vdd.getStatus();
-      if (settings.autoSyncVdd !== false && cachedVddStatus.deviceFound && cachedVddStatus.configuredCount > settings.screens.length) {
-        await vdd.setVirtualCount(settings.screens.length);
+        // If autoSyncVdd is ON, rescue any windows and shrink virtual displays to match remaining TVs
         cachedVddStatus = await vdd.getStatus();
-        await manager.refreshDisplays();
-      }
-      sendJson(res, 200, { ok: true, vdd: cachedVddStatus });
+        if (settings.autoSyncVdd !== false && cachedVddStatus.deviceFound && cachedVddStatus.configuredCount > settings.screens.length) {
+          await vdd.setVirtualCount(settings.screens.length);
+          cachedVddStatus = await vdd.getStatus();
+          const displays = await manager.refreshDisplays();
+          const extended = displays.filter((d) => !d.primary);
+          let remapped = false;
+          settings.screens.forEach((s, i) => {
+            if (Number(s.displayIndex) >= displays.length) {
+              s.displayIndex = extended[i] ? extended[i].index : 0;
+              remapped = true;
+            }
+          });
+          if (remapped) {
+            saveSettings(settings);
+            for (const s of settings.screens) {
+              if (s.enabled) manager.startScreen(s.id);
+            }
+          }
+        }
+        return { status: 200, body: { ok: true, vdd: cachedVddStatus } };
+      });
+      sendJson(res, delRes.status, delRes.body);
       return;
     }
 
@@ -1170,12 +1365,16 @@ async function main() {
 
       try {
         const body = await readJsonBody(req);
-        if (typeof body.name === 'string') screen.name = body.name.slice(0, 32);
-        if (typeof body.captureMode === 'string') screen.captureMode = body.captureMode;
-        if (typeof body.width === 'number') { screen.width = body.width; screen.manualQuality = true; }
-        if (typeof body.height === 'number') { screen.height = body.height; screen.manualQuality = true; }
-        if (typeof body.fps === 'number') { screen.fps = body.fps; screen.manualQuality = true; }
-        if (typeof body.bitrateKbps === 'number') { screen.bitrateKbps = body.bitrateKbps; screen.manualQuality = true; }
+        if (typeof body.name === 'string') screen.name = body.name.trim().slice(0, 32) || screen.name;
+        if (typeof body.captureMode === 'string' && VALID_CAPTURE_MODES.has(body.captureMode)) screen.captureMode = body.captureMode;
+        const nextW = clampInt(body.width, 320, 7680);
+        const nextH = clampInt(body.height, 240, 4320);
+        const nextFps = clampInt(body.fps, 5, 120);
+        const nextBr = clampInt(body.bitrateKbps, 500, 50000);
+        if (nextW !== null) { screen.width = nextW; screen.manualQuality = true; }
+        if (nextH !== null) { screen.height = nextH; screen.manualQuality = true; }
+        if (nextFps !== null) { screen.fps = nextFps; screen.manualQuality = true; }
+        if (nextBr !== null) { screen.bitrateKbps = nextBr; screen.manualQuality = true; }
         if (typeof body.manualQuality === 'boolean') screen.manualQuality = body.manualQuality;
         if (typeof body.enabled === 'boolean') screen.enabled = body.enabled;
         await manager.refreshDisplays();
@@ -1188,7 +1387,7 @@ async function main() {
         }
         sendJson(res, 200, { ok: true, screen });
       } catch (e) {
-        sendJson(res, 400, { error: e.message });
+        sendJson(res, e.statusCode || 400, { error: e.message });
       }
       return;
     }
@@ -1269,50 +1468,52 @@ async function main() {
     if (pathname === '/api/mode' && req.method === 'POST') {
       try {
         const body = await readJsonBody(req);
-        const nextMode = body.mode === 'duplicate' ? 'duplicate' : 'extend';
-        runtimeMode = nextMode;
-        manager.runtimeMode = nextMode;
+        await runSerialized(async () => {
+          const nextMode = body.mode === 'duplicate' ? 'duplicate' : 'extend';
+          runtimeMode = nextMode;
+          manager.runtimeMode = nextMode;
 
-        if (nextMode === 'duplicate') {
-          for (const s of settings.screens) {
-            manager.stopScreen(s.id);
-          }
-          cachedVddStatus = await vdd.getStatus();
-          if (cachedVddStatus.deviceFound && cachedVddStatus.deviceStatus === 'Started') {
-            await vdd.setVirtualCount(0);
+          if (nextMode === 'duplicate') {
+            for (const s of settings.screens) {
+              manager.stopScreen(s.id);
+            }
             cachedVddStatus = await vdd.getStatus();
-          }
-          await manager.refreshDisplays();
-          const dup = manager.getDuplicateConfig();
-          dup.enabled = true;
-          if (dup.displayIndex >= manager.displays.length) dup.displayIndex = 0;
-          saveSettings(settings);
-          manager.startScreen('mirror');
-        } else {
-          const targetVdd = Math.max(1, Math.min(10, Number(settings.startupVirtualCount) || settings.screens.length || 1));
-          cachedVddStatus = await vdd.getStatus();
-          if (cachedVddStatus.deviceFound && cachedVddStatus.deviceStatus !== 'Started') {
-            await vdd.setVirtualCount(targetVdd);
-            cachedVddStatus = await vdd.getStatus();
-          }
-          const displays = await manager.refreshDisplays();
-          const extended = displays.filter((d) => !d.primary);
-          if (extended.length > 0) {
-            settings.screens.forEach((s, i) => {
-              if (extended[i]) {
-                s.displayIndex = extended[i].index;
-                s.enabled = true;
-              }
-            });
+            if (cachedVddStatus.deviceFound && cachedVddStatus.deviceStatus === 'Started') {
+              await vdd.setVirtualCount(0);
+              cachedVddStatus = await vdd.getStatus();
+            }
+            await manager.refreshDisplays();
+            const dup = manager.getDuplicateConfig();
+            dup.enabled = true;
+            if (dup.displayIndex >= manager.displays.length) dup.displayIndex = 0;
             saveSettings(settings);
+            manager.startScreen('mirror');
+          } else {
+            const targetVdd = Math.max(1, Math.min(10, Number(settings.startupVirtualCount) || settings.screens.length || 1));
+            cachedVddStatus = await vdd.getStatus();
+            if (cachedVddStatus.deviceFound && cachedVddStatus.deviceStatus !== 'Started') {
+              await vdd.setVirtualCount(targetVdd);
+              cachedVddStatus = await vdd.getStatus();
+            }
+            const displays = await manager.refreshDisplays();
+            const extended = displays.filter((d) => !d.primary);
+            if (extended.length > 0) {
+              settings.screens.forEach((s, i) => {
+                if (extended[i]) {
+                  s.displayIndex = extended[i].index;
+                  s.enabled = true;
+                }
+              });
+              saveSettings(settings);
+            }
+            for (const s of settings.screens) {
+              if (s.enabled) manager.startScreen(s.id);
+            }
           }
-          for (const s of settings.screens) {
-            if (s.enabled) manager.startScreen(s.id);
-          }
-        }
+        });
         sendJson(res, 200, { ok: true, runtimeMode, vdd: cachedVddStatus, displays: manager.displays });
       } catch (e) {
-        sendJson(res, 400, { ok: false, error: e.message });
+        sendJson(res, e.statusCode || 400, { ok: false, error: e.message });
       }
       return;
     }
@@ -1346,11 +1547,15 @@ async function main() {
         const body = await readJsonBody(req);
         const dup = manager.getDuplicateConfig();
         if (typeof body.name === 'string') dup.name = body.name.trim().slice(0, 40) || 'Duplicate';
-        if (typeof body.captureMode === 'string') dup.captureMode = body.captureMode;
-        if (typeof body.width === 'number') { dup.width = body.width; dup.manualQuality = true; }
-        if (typeof body.height === 'number') { dup.height = body.height; dup.manualQuality = true; }
-        if (typeof body.fps === 'number') { dup.fps = body.fps; dup.manualQuality = true; }
-        if (typeof body.bitrateKbps === 'number') { dup.bitrateKbps = body.bitrateKbps; dup.manualQuality = true; }
+        if (typeof body.captureMode === 'string' && VALID_CAPTURE_MODES.has(body.captureMode)) dup.captureMode = body.captureMode;
+        const nextW = clampInt(body.width, 320, 7680);
+        const nextH = clampInt(body.height, 240, 4320);
+        const nextFps = clampInt(body.fps, 5, 120);
+        const nextBr = clampInt(body.bitrateKbps, 500, 50000);
+        if (nextW !== null) { dup.width = nextW; dup.manualQuality = true; }
+        if (nextH !== null) { dup.height = nextH; dup.manualQuality = true; }
+        if (nextFps !== null) { dup.fps = nextFps; dup.manualQuality = true; }
+        if (nextBr !== null) { dup.bitrateKbps = nextBr; dup.manualQuality = true; }
         if (typeof body.manualQuality === 'boolean') dup.manualQuality = body.manualQuality;
         if (typeof body.allowControl === 'boolean') {
           dup.allowControl = body.allowControl;
@@ -1368,63 +1573,83 @@ async function main() {
         }
         sendJson(res, 200, { ok: true, duplicate: dup });
       } catch (e) {
-        sendJson(res, 400, { ok: false, error: e.message });
+        sendJson(res, e.statusCode || 400, { ok: false, error: e.message });
       }
       return;
     }
 
     // 3. Static Routes
     if (pathname === '/' || pathname === '/mirror' || /^\/tv\d+$/.test(pathname)) {
-      serveStaticFile(res, path.join(PUBLIC_DIR, 'index.html'));
+      await serveStaticFile(req, res, path.join(PUBLIC_DIR, 'index.html'));
       return;
     }
     if (pathname === '/wall') {
-      serveStaticFile(res, path.join(PUBLIC_DIR, 'wall.html'));
+      await serveStaticFile(req, res, path.join(PUBLIC_DIR, 'wall.html'));
       return;
     }
     if (pathname === '/admin') {
-      serveStaticFile(res, path.join(PUBLIC_DIR, 'admin.html'));
+      await serveStaticFile(req, res, path.join(PUBLIC_DIR, 'admin.html'));
       return;
     }
 
-    const safeRel = path.normalize(pathname).replace(/^(\.\.[/\\])+/, '');
-    serveStaticFile(res, path.join(PUBLIC_DIR, safeRel));
+    const safeRel = pathname.replace(/^\/+/, '');
+    await serveStaticFile(req, res, path.join(PUBLIC_DIR, safeRel));
+    } catch (err) {
+      console.warn('[HTTP Error]', err && err.stack ? err.stack : err);
+      if (!res.headersSent) {
+        sendJson(res, 500, { ok: false, error: 'Internal server error' });
+      } else if (!res.writableEnded) {
+        try { res.end(); } catch {}
+      }
+    }
   });
 
   // WebSocket Upgrade: MSE fMP4 fallback (/ws/mse/tv1) AND Remote Input (/ws/input/tv1)
-  server.on('upgrade', (req, socket) => {
-    const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      const normPath = path.posix.normalize(parsedUrl.pathname || '/');
+      const isExternal = tunnel.isExternalRequest(req);
 
-    if (tunnel.isExternalRequest(req) && !tunnel.isAuthenticated(req, parsedUrl)) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      if (isExternal && !tunnel.isAuthenticated(req, parsedUrl)) {
+        socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        return;
+      }
+
+      const mseMatch = normPath.match(/^\/ws\/mse\/(tv\d+|mirror)$/);
+      if (mseMatch) {
+        mseBridge.handleUpgrade(req, socket, mseMatch[1], head);
+        return;
+      }
+
+      const inputMatch = normPath.match(/^\/ws\/input\/(tv\d+|wall|mirror)$/);
+      if (inputMatch) {
+        const target = inputMatch[1];
+        const isLocalAdmin = isLoopbackClient(req) && !isExternal;
+        if (target === 'wall' && !isLocalAdmin) {
+          socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          return;
+        }
+        const sessionId = parsedUrl.searchParams.get('sessionId');
+        // Never grant privileged special/wall access to remote LAN or Tunnel clients!
+        const isSpecial = isLocalAdmin && (parsedUrl.searchParams.get('special') === '1' || target === 'wall');
+        inputBridge.handleUpgrade(req, socket, target, sessionId, isSpecial, head);
+        return;
+      }
+
+      if (normPath === '/ws/presence') {
+        tvCaster.handlePresenceUpgrade(req, socket, {
+          sessionId: parsedUrl.searchParams.get('sessionId'),
+          deviceLabel: parsedUrl.searchParams.get('device') || 'TV Browser',
+          clientIp: getClientIp(req),
+        }, head);
+        return;
+      }
+
       socket.destroy();
-      return;
+    } catch {
+      try { socket.destroy(); } catch {}
     }
-
-    const mseMatch = parsedUrl.pathname.match(/^\/ws\/mse\/(tv\d+|mirror)$/);
-    if (mseMatch) {
-      mseBridge.handleUpgrade(req, socket, mseMatch[1]);
-      return;
-    }
-
-    const inputMatch = parsedUrl.pathname.match(/^\/ws\/input\/(tv\d+|wall|mirror)$/);
-    if (inputMatch) {
-      const sessionId = parsedUrl.searchParams.get('sessionId');
-      const isSpecial = parsedUrl.searchParams.get('special') === '1' || inputMatch[1] === 'wall';
-      inputBridge.handleUpgrade(req, socket, inputMatch[1], sessionId, isSpecial);
-      return;
-    }
-
-    if (parsedUrl.pathname === '/ws/presence') {
-      tvCaster.handlePresenceUpgrade(req, socket, {
-        sessionId: parsedUrl.searchParams.get('sessionId'),
-        deviceLabel: parsedUrl.searchParams.get('device') || 'TV Browser',
-        clientIp: getClientIp(req),
-      });
-      return;
-    }
-
-    socket.destroy();
   });
 
   server.on('error', (err) => {
@@ -1444,6 +1669,16 @@ async function main() {
       addrs.forEach((a) => console.log(`    • [${a.interface}] http://${a.address}:${settings.httpPort}`));
     }
     console.log(`  PC Admin Panel          : http://localhost:${settings.httpPort}/admin`);
+    if (openAdminOnBoot && process.platform === 'win32') {
+      // Launch Admin URL via explorer.exe AFTER the server is actually listening (de-elevated!)
+      const opener = spawn('explorer.exe', [`http://localhost:${settings.httpPort}/admin`], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      opener.on('error', () => {});
+      opener.unref();
+    }
     if (startHotspotOnBoot) {
       console.log('  Starting PC Offline Wi-Fi Hotspot (Wi-Fi Direct SoftAP, 0 Internet)...');
       const hst = await hotspot.start();
@@ -1490,6 +1725,7 @@ async function main() {
       console.log(`Cleanup done: rescued ${clean.rescued} window(s), virtual displays cleared=${clean.ok}`);
     }
 
+    server.closeAllConnections?.();
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 1200);
   };
@@ -1501,10 +1737,10 @@ async function main() {
 
   // Never crash the entire streaming server on transient Wi-Fi socket disconnects (ECONNRESET/EPIPE)
   process.on('uncaughtException', (err) => {
-    console.warn('[Server Warning] Uncaught exception:', err && err.message ? err.message : err);
+    console.warn('[Server Warning] Uncaught exception:', err && err.stack ? err.stack : err);
   });
   process.on('unhandledRejection', (reason) => {
-    console.warn('[Server Warning] Unhandled rejection:', reason && reason.message ? reason.message : reason);
+    console.warn('[Server Warning] Unhandled rejection:', reason && reason.stack ? reason.stack : reason);
   });
 }
 

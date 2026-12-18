@@ -1,9 +1,19 @@
 param(
-    [string]$Ssid = "LAN-Extend-TV",
-    [string]$Password = "12345678"
+    [string]$Ssid = "",
+    [string]$Password = ""
 )
 
 $ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+if ([string]::IsNullOrWhiteSpace($Ssid) -and -not [string]::IsNullOrWhiteSpace($env:LAN_HOTSPOT_SSID)) {
+    $Ssid = $env:LAN_HOTSPOT_SSID
+}
+if ([string]::IsNullOrWhiteSpace($Password) -and -not [string]::IsNullOrWhiteSpace($env:LAN_HOTSPOT_PASS)) {
+    $Password = $env:LAN_HOTSPOT_PASS
+}
+if ([string]::IsNullOrWhiteSpace($Ssid)) { $Ssid = "LAN-Extend-TV" }
+if ($Password.Length -lt 8) { $Password = "12345678" }
 
 # Prevent Windows Modern Standby & WLAN AutoConfig 60-second background scans from dropping SoftAP
 $wlanHelperCode = @"
@@ -70,38 +80,45 @@ try {
 
 function Emit-State {
     param([string]$Status, [string]$Ip = "", [string]$Err = "")
-    $safeSsid = $Ssid.Replace('\', '\\').Replace('"', '\"')
-    $safePass = $Password.Replace('\', '\\').Replace('"', '\"')
-    $safeIp   = $Ip.Replace('\', '\\').Replace('"', '\"')
-    $safeErr  = $Err.Replace('\', '\\').Replace('"', '\"').Replace("`r", " ").Replace("`n", " ")
-    $line = "@HOTSPOT_STATE {""status"":""$Status"",""ssid"":""$safeSsid"",""password"":""$safePass"",""ip"":""$safeIp"",""error"":""$safeErr""}"
-    [Console]::Out.WriteLine($line)
+    $obj = [ordered]@{
+        status   = $Status
+        ssid     = $Ssid
+        password = $Password
+        ip       = $Ip
+        error    = $Err
+    }
+    $json = $obj | ConvertTo-Json -Compress
+    [Console]::Out.WriteLine("@HOTSPOT_STATE $json")
     [Console]::Out.Flush()
 }
 
 function Get-SoftApIp {
     try {
         $nics = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
+        $fallbackIp = ""
         foreach ($nic in $nics) {
             if ($nic.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
-            $n = ($nic.Name + " " + $nic.Description).ToLower()
-            if ($n -like "*wi-fi direct*" -or $n -like "*local area connection*" -or $n -like "*hosted network*") {
-                foreach ($ua in $nic.GetIPProperties().UnicastAddresses) {
-                    if ($ua.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
-                        $ipStr = $ua.Address.IPAddressToString
-                        if (-not $ipStr.StartsWith("169.254.") -and $ipStr -ne "127.0.0.1") {
-                            return $ipStr
-                        }
+            $desc = ($nic.Description + "").ToLower()
+            $name = ($nic.Name + "").ToLower()
+            # Match ONLY Wi-Fi Direct / Hosted Network / SoftAP adapters (never match Ethernet/VPN/VMware "Local Area Connection"!)
+            $isSoftAp = $desc -like "*wi-fi direct*" -or $desc -like "*hosted network*" -or $name -like "local area connection`**"
+            if (-not $isSoftAp) { continue }
+            foreach ($ua in $nic.GetIPProperties().UnicastAddresses) {
+                if ($ua.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                    $ipStr = $ua.Address.IPAddressToString
+                    if ($ipStr.StartsWith("192.168.137.")) {
+                        return $ipStr
+                    }
+                    if (-not $ipStr.StartsWith("169.254.") -and $ipStr -ne "127.0.0.1" -and -not $fallbackIp) {
+                        $fallbackIp = $ipStr
                     }
                 }
             }
         }
+        return $fallbackIp
     } catch {}
     return ""
 }
-
-if ([string]::IsNullOrWhiteSpace($Ssid)) { $Ssid = "LAN-Extend-TV" }
-if ($Password.Length -lt 8) { $Password = "12345678" }
 
 $pub = $null
 $listener = $null
@@ -129,9 +146,18 @@ function Start-SoftApPublisher {
         Start-Sleep -Milliseconds 200
         $st = [string]$p.Status
         if ($st -eq "Started") { return $true }
-        if ($st -eq "Aborted") { return $false }
+        if ($st -eq "Aborted") {
+            try { $p.Stop() } catch {}
+            $script:pub = $null
+            return $false
+        }
     }
-    return ([string]$p.Status -eq "Started")
+    if ([string]$p.Status -ne "Started") {
+        try { $p.Stop() } catch {}
+        $script:pub = $null
+        return $false
+    }
+    return $true
 }
 
 try {
@@ -151,12 +177,24 @@ try {
         exit 1
     }
 
+    # Non-blocking stdin reader so HotspotManager.stop() can trigger a clean exit and run finally{}!
+    $stopTask = $null
+    try {
+        if ([Console]::IsInputRedirected) {
+            $stopTask = [Console]::In.ReadLineAsync()
+        }
+    } catch {}
+
     $lastIp = ""
     $tick = 0
     while ($true) {
+        if ($stopTask -and $stopTask.IsCompleted) {
+            break
+        }
         $st = [string]$script:pub.Status
         if ($st -eq "Aborted" -or $st -eq "Stopped") {
             Start-Sleep -Milliseconds 1500
+            if ($stopTask -and $stopTask.IsCompleted) { break }
             $healed = Start-SoftApPublisher
             if (-not $healed) {
                 Emit-State -Status "error" -Err "Wi-Fi Direct SoftAP interrupted ($st) and could not auto-restart"
@@ -174,7 +212,11 @@ try {
         if ($tick % 15 -eq 0) {
             try { [LanExtend.WinRadio]::SetBackgroundScan($false) | Out-Null } catch {}
         }
-        Start-Sleep -Seconds 2
+        if ($stopTask) {
+            $null = $stopTask.Wait(2000)
+        } else {
+            Start-Sleep -Seconds 2
+        }
     }
 } catch {
     Emit-State -Status "error" -Err $_.Exception.Message

@@ -2,13 +2,15 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 
 class TunnelManager {
-  constructor({ rootDir, httpPort }) {
+  constructor({ rootDir, httpPort, onStatusChange = null }) {
     this.binPath = path.join(rootDir, 'bin', 'cloudflared.exe');
     this.httpPort = httpPort;
+    this.onStatusChange = onStatusChange;
     this.proc = null;
     this.status = 'stopped'; // 'stopped' | 'starting' | 'running' | 'error'
     this.provider = null;    // 'cloudflare' | 'localhost.run'
@@ -18,20 +20,35 @@ class TunnelManager {
     this.pin = this._genPin();
     this.authToken = crypto.randomBytes(18).toString('hex');
     this.stopping = false;
+    this._gen = 0;
+    this._startPromise = null;
+    this._availableCache = null;
+    this._pinFailures = new Map(); // key -> { count, lockedUntil }
   }
 
   _genPin() {
     return String(crypto.randomInt(1000, 10000));
   }
 
-  isAvailable() {
-    return fs.existsSync(this.binPath) || fs.existsSync('C:\\Windows\\System32\\OpenSSH\\ssh.exe');
+  _emitStatusChange() {
+    if (typeof this.onStatusChange === 'function') {
+      try { this.onStatusChange(this.status === 'running', this.getStatus()); } catch {}
+    }
+  }
+
+  isAvailable(forceRefresh = false) {
+    if (!forceRefresh && this._availableCache !== null) {
+      return this._availableCache;
+    }
+    this._availableCache =
+      fs.existsSync(this.binPath) || fs.existsSync('C:\\Windows\\System32\\OpenSSH\\ssh.exe');
+    return this._availableCache;
   }
 
   isExternalRequest(req) {
     const h = req.headers || {};
     if (h['cf-connecting-ip'] || h['cf-ray'] || h['cf-visitor'] || h['x-forwarded-for'] || h['x-forwarded-host']) return true;
-    const host = String(h.host || '').toLowerCase();
+    const host = String(h.host || '').toLowerCase().split(':')[0];
     if (host.endsWith('.trycloudflare.com') || host.endsWith('.lhr.life') || host.endsWith('.localhost.run')) return true;
     return false;
   }
@@ -44,42 +61,104 @@ class TunnelManager {
       if (idx > 0) {
         const k = part.slice(0, idx).trim();
         const v = part.slice(idx + 1).trim();
-        out[k] = decodeURIComponent(v);
+        try {
+          out[k] = decodeURIComponent(v);
+        } catch {
+          out[k] = v;
+        }
       }
     });
     return out;
   }
 
-  verifyPin(inputPin) {
-    const clean = String(inputPin || '').trim();
-    if (clean.length !== this.pin.length) return false;
+  _clientKey(req) {
+    const h = (req && req.headers) || {};
+    const cfIp = h['cf-connecting-ip'];
+    const xff = h['x-forwarded-for'];
+    const ip = cfIp || (xff ? String(xff).split(',')[0].trim() : '') || (req && req.socket && req.socket.remoteAddress) || 'unknown';
+    return String(ip).slice(0, 64);
+  }
+
+  checkPinRateLimit(req) {
+    const key = this._clientKey(req);
+    const rec = this._pinFailures.get(key);
+    if (!rec) return { allowed: true, retryAfterSec: 0 };
+    const now = Date.now();
+    if (rec.lockedUntil && now < rec.lockedUntil) {
+      return { allowed: false, retryAfterSec: Math.ceil((rec.lockedUntil - now) / 1000) };
+    }
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  recordPinResult(req, ok) {
+    const key = this._clientKey(req);
+    if (ok) {
+      this._pinFailures.delete(key);
+      return;
+    }
+    // Bound map size to prevent memory abuse
+    if (this._pinFailures.size > 500) {
+      const oldestKey = this._pinFailures.keys().next().value;
+      if (oldestKey) this._pinFailures.delete(oldestKey);
+    }
+    const prev = this._pinFailures.get(key) || { count: 0, lockedUntil: 0 };
+    const count = prev.count + 1;
+    let lockedUntil = 0;
+    if (count >= 5) {
+      const exponent = Math.min(4, Math.floor((count - 5) / 2));
+      const lockMs = 60 * 1000 * Math.pow(2, exponent); // 60s -> 120s -> 240s -> 480s -> 960s
+      lockedUntil = Date.now() + lockMs;
+    }
+    this._pinFailures.set(key, { count, lockedUntil });
+  }
+
+  _timingSafeEquals(a, b) {
+    const sa = String(a || '');
+    const sb = String(b || '');
+    if (sa.length !== sb.length || sa.length === 0) return false;
     try {
-      return crypto.timingSafeEqual(Buffer.from(clean), Buffer.from(this.pin));
+      return crypto.timingSafeEqual(Buffer.from(sa), Buffer.from(sb));
     } catch {
       return false;
     }
   }
 
+  verifyPin(inputPin) {
+    const clean = String(inputPin || '').trim();
+    return this._timingSafeEquals(clean, this.pin);
+  }
+
   isAuthenticated(req, parsedUrl = null) {
     if (!this.requirePin) return true;
     const cookies = this._parseCookies(req);
-    if (cookies.lan_extend_pin && cookies.lan_extend_pin === this.authToken) {
+    if (cookies.lan_extend_pin && this._timingSafeEquals(cookies.lan_extend_pin, this.authToken)) {
       return true;
     }
     if (parsedUrl && parsedUrl.searchParams) {
       const qPin = parsedUrl.searchParams.get('pin');
-      if (qPin && this.verifyPin(qPin)) return true;
+      if (qPin) {
+        const limit = this.checkPinRateLimit(req);
+        if (!limit.allowed) return false;
+        const ok = this.verifyPin(qPin);
+        this.recordPinResult(req, ok);
+        if (ok) return true;
+      }
     }
     return false;
   }
 
-  getAuthCookieHeader() {
-    return `lan_extend_pin=${encodeURIComponent(this.authToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200`;
+  getAuthCookieHeader(req = null) {
+    const isHttps =
+      req &&
+      (this.isExternalRequest(req) ||
+        String((req.headers && req.headers['x-forwarded-proto']) || '').toLowerCase() === 'https');
+    return `lan_extend_pin=${encodeURIComponent(this.authToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200${isHttps ? '; Secure' : ''}`;
   }
 
   regeneratePin() {
     this.pin = this._genPin();
     this.authToken = crypto.randomBytes(18).toString('hex');
+    this._pinFailures.clear();
     return this.pin;
   }
 
@@ -87,16 +166,18 @@ class TunnelManager {
     this.requirePin = Boolean(flag);
   }
 
-  _startCloudflare() {
+  _startCloudflare(gen) {
     return new Promise((resolve) => {
       if (!fs.existsSync(this.binPath)) {
         return resolve({ ok: false, rateLimited: false, error: 'missing cloudflared.exe' });
       }
       let settled = false;
       let tail = '';
+      let timer = null;
       const done = (res) => {
         if (!settled) {
           settled = true;
+          clearTimeout(timer);
           resolve(res);
         }
       };
@@ -109,14 +190,16 @@ class TunnelManager {
       this.proc = proc;
 
       const onOut = (chunk) => {
+        if (this._gen !== gen || this.proc !== proc) return;
         const text = chunk.toString('utf8');
-        tail = (tail + text).slice(-1600);
-        const m = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+        tail = (tail + text).slice(-2000);
+        const m = tail.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
         if (m && !this.url) {
           this.url = m[0];
           this.provider = 'cloudflare';
           this.status = 'running';
           this.error = null;
+          this._emitStatusChange();
           done({ ok: true });
         }
       };
@@ -124,11 +207,16 @@ class TunnelManager {
       proc.stdout.on('data', onOut);
       proc.stderr.on('data', onOut);
 
-      proc.on('exit', (code) => {
+      proc.on('error', (err) => {
         if (this.proc === proc) this.proc = null;
-        if (this.stopping) {
-          this.status = 'stopped';
-          this.url = null;
+        if (this._gen !== gen) return done({ ok: false, stopped: true });
+        done({ ok: false, rateLimited: false, error: err.message });
+      });
+
+      proc.on('exit', (code) => {
+        const wasCurrent = this.proc === proc && this._gen === gen;
+        if (this.proc === proc) this.proc = null;
+        if (!wasCurrent || this.stopping) {
           return done({ ok: false, stopped: true });
         }
         const rateLimited = /429|too many requests|tunnelstore/i.test(tail);
@@ -138,11 +226,13 @@ class TunnelManager {
           this.status = 'error';
           this.url = null;
           this.error = `Cloudflare Tunnel หลุดการเชื่อมต่อ (code ${code})`;
+          this._emitStatusChange();
         }
       });
 
-      setTimeout(() => {
+      timer = setTimeout(() => {
         if (!settled) {
+          if (this.proc === proc) this.proc = null;
           try { proc.kill('SIGKILL'); } catch {}
           done({ ok: false, rateLimited: /429/i.test(tail), error: 'Cloudflare Tunnel timeout' });
         }
@@ -150,16 +240,18 @@ class TunnelManager {
     });
   }
 
-  _startLocalhostRunFallback() {
+  _startLocalhostRunFallback(gen) {
     return new Promise((resolve) => {
       const sshBin = fs.existsSync('C:\\Windows\\System32\\OpenSSH\\ssh.exe')
         ? 'C:\\Windows\\System32\\OpenSSH\\ssh.exe'
         : 'ssh.exe';
       let settled = false;
       let tail = '';
+      let timer = null;
       const done = (res) => {
         if (!settled) {
           settled = true;
+          clearTimeout(timer);
           resolve(res);
         }
       };
@@ -168,7 +260,7 @@ class TunnelManager {
         sshBin,
         [
           '-o', 'StrictHostKeyChecking=no',
-          '-o', 'UserKnownHostsFile=NUL',
+          '-o', `UserKnownHostsFile=${os.devNull}`,
           '-o', 'ServerAliveInterval=30',
           '-o', 'ExitOnForwardFailure=yes',
           '-T',
@@ -180,14 +272,16 @@ class TunnelManager {
       this.proc = proc;
 
       const onOut = (chunk) => {
+        if (this._gen !== gen || this.proc !== proc) return;
         const text = chunk.toString('utf8');
-        tail = (tail + text).slice(-1600);
-        const m = text.match(/https:\/\/[a-z0-9-]+\.lhr\.life/i);
+        tail = (tail + text).slice(-2000);
+        const m = tail.match(/https:\/\/[a-z0-9-]+\.lhr\.life/i);
         if (m && !this.url) {
           this.url = m[0];
           this.provider = 'localhost.run';
           this.status = 'running';
           this.error = null;
+          this._emitStatusChange();
           done({ ok: true });
         }
       };
@@ -195,11 +289,16 @@ class TunnelManager {
       proc.stdout.on('data', onOut);
       proc.stderr.on('data', onOut);
 
-      proc.on('exit', (code) => {
+      proc.on('error', (err) => {
         if (this.proc === proc) this.proc = null;
-        if (this.stopping) {
-          this.status = 'stopped';
-          this.url = null;
+        if (this._gen !== gen) return done({ ok: false, stopped: true });
+        done({ ok: false, error: err.message });
+      });
+
+      proc.on('exit', (code) => {
+        const wasCurrent = this.proc === proc && this._gen === gen;
+        if (this.proc === proc) this.proc = null;
+        if (!wasCurrent || this.stopping) {
           return done({ ok: false, stopped: true });
         }
         if (!settled) {
@@ -208,11 +307,13 @@ class TunnelManager {
           this.status = 'error';
           this.url = null;
           this.error = `Fallback Tunnel (localhost.run) หลุดการเชื่อมต่อ (code ${code})`;
+          this._emitStatusChange();
         }
       });
 
-      setTimeout(() => {
+      timer = setTimeout(() => {
         if (!settled) {
+          if (this.proc === proc) this.proc = null;
           try { proc.kill('SIGKILL'); } catch {}
           done({ ok: false, error: 'localhost.run timeout' });
         }
@@ -221,47 +322,62 @@ class TunnelManager {
   }
 
   async start() {
-    if (this.proc) return this.getStatus();
-    if (!this.isAvailable()) {
+    if (this._startPromise) return this._startPromise;
+    if (this.proc && this.status === 'running') return this.getStatus();
+    if (!this.isAvailable(true)) {
       this.status = 'error';
       this.error = 'ไม่พบ bin/cloudflared.exe หรือ ssh.exe';
       return this.getStatus();
     }
 
+    const gen = ++this._gen;
     this.stopping = false;
     this.status = 'starting';
     this.provider = null;
     this.url = null;
     this.error = null;
 
-    // 1. Try Cloudflare Quick Tunnel first
-    const cfRes = await this._startCloudflare();
-    if (cfRes.ok || this.stopping) return this.getStatus();
+    this._startPromise = (async () => {
+      try {
+        // 1. Try Cloudflare Quick Tunnel first
+        const cfRes = await this._startCloudflare(gen);
+        if (cfRes.ok || this.stopping || this._gen !== gen) return this.getStatus();
 
-    // 2. If Cloudflare rate-limits (HTTP 429 on shared CG-NAT IPs) or fails, auto-fallback to localhost.run via built-in ssh.exe!
-    const fbRes = await this._startLocalhostRunFallback();
-    if (fbRes.ok || this.stopping) return this.getStatus();
+        // 2. If Cloudflare rate-limits (HTTP 429 on shared CG-NAT IPs) or fails, auto-fallback to localhost.run via built-in ssh.exe!
+        const fbRes = await this._startLocalhostRunFallback(gen);
+        if (fbRes.ok || this.stopping || this._gen !== gen) return this.getStatus();
 
-    this.status = 'error';
-    this.url = null;
-    this.error = cfRes.rateLimited
-      ? `Cloudflare ติด Rate Limit ชั่วคราว (429) และ Fallback ไม่สำเร็จ: ${fbRes.error} — ลองกดเปิดใหม่อีกครั้งใน 1-2 นาที`
-      : `เปิด Tunnel ไม่สำเร็จ: ${cfRes.error}`;
-    return this.getStatus();
+        this.status = 'error';
+        this.url = null;
+        this.error = cfRes.rateLimited
+          ? `Cloudflare ติด Rate Limit ชั่วคราว (429) และ Fallback ไม่สำเร็จ: ${fbRes.error} — ลองกดเปิดใหม่อีกครั้งใน 1-2 นาที`
+          : `เปิด Tunnel ไม่สำเร็จ: ${cfRes.error}`;
+        this._emitStatusChange();
+        return this.getStatus();
+      } finally {
+        this._startPromise = null;
+      }
+    })();
+
+    return this._startPromise;
   }
 
   stop() {
+    this._gen++;
     this.stopping = true;
-    if (this.proc) {
+    const oldProc = this.proc;
+    this.proc = null;
+    if (oldProc) {
       try {
-        this.proc.kill('SIGKILL');
+        oldProc.kill('SIGKILL');
       } catch {}
-      this.proc = null;
     }
+    const wasRunning = this.status === 'running';
     this.status = 'stopped';
     this.provider = null;
     this.url = null;
     this.error = null;
+    if (wasRunning) this._emitStatusChange();
   }
 
   getStatus() {
@@ -278,7 +394,8 @@ class TunnelManager {
   }
 
   renderPinGateHtml(nextPath = '/') {
-    const safeNext = String(nextPath || '/').replace(/[^a-zA-Z0-9/_?=&-]/g, '');
+    let safeNext = String(nextPath || '/').replace(/[^a-zA-Z0-9/_?=&-]/g, '');
+    if (!/^\/(?!\/)/.test(safeNext)) safeNext = '/';
     return `<!DOCTYPE html>
 <html lang="th">
 <head>
@@ -313,7 +430,7 @@ class TunnelManager {
       err.textContent='';
       const r=await fetch('/api/tunnel/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:p.value.trim()})});
       const d=await r.json().catch(()=>({}));
-      if(r.ok&&d.ok){location.replace(${JSON.stringify(safeNext || '/')});}
+      if(r.ok&&d.ok){location.replace(${JSON.stringify(safeNext)});}
       else{err.textContent=d.error||'รหัส PIN ไม่ถูกต้อง';p.select();}
     });
   </script>

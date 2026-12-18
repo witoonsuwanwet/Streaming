@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 const HotspotKeepAlive = require('./hotspot-keepalive');
 
 class HotspotManager {
@@ -19,6 +19,10 @@ class HotspotManager {
     this.ip = null;
     this.error = null;
     this.stopping = false;
+    this._gen = 0;
+    this._retryCount = 0;
+    this._runningSince = 0;
+    this.restartTimer = null;
     this.keepAlive = new HotspotKeepAlive({
       appPort: httpPort,
       captivePopup: this.captivePopup,
@@ -46,8 +50,8 @@ class HotspotManager {
       if (cleanSsid.length >= 2) this.ssid = cleanSsid;
     }
     if (opts.password && typeof opts.password === 'string') {
-      const cleanPw = opts.password.trim().slice(0, 32);
-      if (cleanPw.length >= 8) this.password = cleanPw;
+      const cleanPw = opts.password.trim().slice(0, 63);
+      if (/^[\x20-\x7E]{8,63}$/.test(cleanPw)) this.password = cleanPw;
     }
     if (typeof opts.captivePopup === 'boolean') {
       this.setCaptivePopup(opts.captivePopup);
@@ -67,6 +71,7 @@ class HotspotManager {
       return Promise.resolve(this.getStatus());
     }
 
+    const gen = ++this._gen;
     this.stopping = false;
     this.status = 'starting';
     this.ip = null;
@@ -74,29 +79,40 @@ class HotspotManager {
 
     return new Promise((resolve) => {
       let settled = false;
+      let startTimer = null;
       const done = () => {
         if (!settled) {
           settled = true;
+          clearTimeout(startTimer);
           resolve(this.getStatus());
         }
       };
 
+      // Pass SSID/Password via environment variables instead of CLI args (avoids quoting/dash parsing bugs & hides password from process list)
       const proc = spawn(
         'powershell.exe',
         [
           '-NoProfile',
           '-ExecutionPolicy', 'Bypass',
           '-File', this.scriptPath,
-          '-Ssid', this.ssid,
-          '-Password', this.password,
         ],
-        { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+        {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          env: {
+            ...process.env,
+            LAN_HOTSPOT_SSID: this.ssid,
+            LAN_HOTSPOT_PASS: this.password,
+          },
+        }
       );
       this.proc = proc;
+      if (proc.stdin) proc.stdin.on('error', () => {});
 
       let buf = '';
       let errTail = '';
       proc.stdout.on('data', (chunk) => {
+        if (this._gen !== gen || this.proc !== proc) return;
         buf += chunk.toString('utf8');
         const lines = buf.split(/\r?\n/);
         buf = lines.pop() || '';
@@ -109,6 +125,7 @@ class HotspotManager {
               if (st.ip) this.ip = st.ip;
               if (st.error) this.error = st.error;
               if (this.status === 'running') {
+                this._runningSince = Date.now();
                 this.keepAlive.start(this.ip || '192.168.137.1');
                 done();
               } else if (this.status === 'error') {
@@ -123,11 +140,24 @@ class HotspotManager {
       });
 
       proc.stderr.on('data', (c) => {
+        if (this._gen !== gen || this.proc !== proc) return;
         errTail = (errTail + ' ' + c.toString('utf8')).slice(-600);
       });
 
-      proc.on('exit', (code) => {
+      proc.on('error', (err) => {
         if (this.proc === proc) this.proc = null;
+        if (this._gen !== gen) return done();
+        this.keepAlive.stop();
+        this.status = 'error';
+        this.error = `ไม่สามารถเริ่ม PowerShell Hotspot ได้: ${err.message}`;
+        done();
+      });
+
+      proc.on('exit', (code) => {
+        const isCurrent = this._gen === gen && this.proc === proc;
+        if (this.proc === proc) this.proc = null;
+        if (!isCurrent) return done();
+        this.keepAlive.stop();
         if (this.stopping) {
           this.status = 'stopped';
           this.ip = null;
@@ -136,26 +166,37 @@ class HotspotManager {
           return;
         }
         const wasRunning = this.status === 'running';
+        const ranLong = wasRunning && (Date.now() - this._runningSince > 60000);
+        if (ranLong) this._retryCount = 0;
         if (this.status !== 'error') {
           this.status = 'error';
           this.error = errTail.trim() || `Hotspot process exited (code ${code})`;
         }
         done();
-        // Auto-recover if SoftAP helper dropped after running successfully
-        if (wasRunning && !this.stopping) {
+        // Auto-recover with exponential backoff (capped at 5 retries) if SoftAP helper dropped after running
+        if (wasRunning && !this.stopping && this._retryCount < 5) {
+          this._retryCount++;
+          const delayMs = Math.min(30000, 2500 * Math.pow(2, this._retryCount - 1));
           clearTimeout(this.restartTimer);
           this.restartTimer = setTimeout(() => {
-            if (!this.stopping && !this.proc) {
+            this.restartTimer = null;
+            if (!this.stopping && !this.proc && this._gen === gen) {
               this.start();
             }
-          }, 2500);
+          }, delayMs);
         }
       });
 
-      setTimeout(() => {
-        if (!settled) {
-          if (!this.error && this.status !== 'running') {
-            this.error = errTail.trim() || `Timed out waiting for Wi-Fi Direct SoftAP (status=${this.status})`;
+      startTimer = setTimeout(() => {
+        if (!settled && this._gen === gen) {
+          if (this.proc === proc) {
+            this._gracefulStopProc(proc);
+            this.proc = null;
+          }
+          this.keepAlive.stop();
+          this.status = 'error';
+          if (!this.error) {
+            this.error = errTail.trim() || `Timed out waiting for Wi-Fi Direct SoftAP`;
           }
           done();
         }
@@ -163,15 +204,39 @@ class HotspotManager {
     });
   }
 
+  _gracefulStopProc(proc) {
+    if (!proc) return;
+    // Signal offline-hotspot.ps1 via stdin EOF / STOP so its finally{} block re-enables Wi-Fi background scan!
+    try {
+      if (proc.stdin && proc.stdin.writable) {
+        proc.stdin.write('STOP\n');
+        proc.stdin.end();
+      }
+    } catch {}
+    const pid = proc.pid;
+    const killTimer = setTimeout(() => {
+      if (proc.exitCode === null && !proc.killed) {
+        if (pid && process.platform === 'win32') {
+          execFile('taskkill', ['/T', '/F', '/PID', String(pid)], { timeout: 2500, windowsHide: true }, () => {});
+        }
+        try { proc.kill('SIGKILL'); } catch {}
+      }
+    }, 2500);
+    if (killTimer.unref) killTimer.unref();
+    proc.once('exit', () => clearTimeout(killTimer));
+  }
+
   stop() {
+    this._gen++;
     this.stopping = true;
+    this._retryCount = 0;
     clearTimeout(this.restartTimer);
+    this.restartTimer = null;
     this.keepAlive.stop();
-    if (this.proc) {
-      try {
-        this.proc.kill('SIGKILL');
-      } catch {}
-      this.proc = null;
+    const oldProc = this.proc;
+    this.proc = null;
+    if (oldProc) {
+      this._gracefulStopProc(oldProc);
     }
     this.status = 'stopped';
     this.ip = null;

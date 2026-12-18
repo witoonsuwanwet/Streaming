@@ -1,10 +1,10 @@
-# Completely remove Virtual Display Driver (MttVDD / IddSampleDriver) devices & driver packages
+﻿# Completely remove Virtual Display Driver (MttVDD / IddSampleDriver) devices & driver packages
 $ErrorActionPreference = "Continue"
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
     Write-Host "Requesting Administrator privileges..."
-    Start-Process powershell.exe -Verb RunAs -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
     exit
 }
 
@@ -23,24 +23,35 @@ if ($devs) {
     foreach ($d in $devs) {
         Write-Host "  Removing device: $($d.FriendlyName) ($($d.InstanceId))"
         & pnputil.exe /remove-device "$($d.InstanceId)" /subtree
+        if ($LASTEXITCODE -ne 0) {
+            & pnputil.exe /remove-device "$($d.InstanceId)"
+        }
     }
 } else {
     Write-Host "  No Virtual Display PnP devices found."
 }
 
-# 2. Remove OEM driver packages from Windows Driver Store
+# 2. Remove OEM driver packages from Windows Driver Store (locale-independent!)
 Write-Host "`n[2/3] Removing Virtual Display Driver packages from Driver Store..."
 $enumOut = (& pnputil.exe /enum-drivers) -join "`n"
-$blocks = $enumOut -split "(?=\r?\nPublished Name\s*:)"
+$blocks = $enumOut -split "\r?\n\s*\r?\n"
 $removedAny = $false
+$seenOem = @{}
 
 foreach ($block in $blocks) {
     if ($block -match "mttvdd\.inf|iddsampledriver\.inf|virtualdisplaydriver|mikethetech") {
-        if ($block -match "Published Name\s*:\s*(oem\d+\.inf)") {
-            $oem = $Matches[1]
-            Write-Host "  Deleting driver package: $oem"
-            & pnputil.exe /delete-driver $oem /uninstall /force
-            $removedAny = $true
+        if ($block -match "\b(oem\d+\.inf)\b") {
+            $oem = $Matches[1].ToLower()
+            if (-not $seenOem.ContainsKey($oem)) {
+                $seenOem[$oem] = $true
+                Write-Host "  Deleting driver package: $oem"
+                & pnputil.exe /delete-driver $oem /uninstall /force
+                if ($LASTEXITCODE -eq 0) {
+                    $removedAny = $true
+                } else {
+                    Write-Warning "  pnputil /delete-driver $oem returned exit code $LASTEXITCODE"
+                }
+            }
         }
     }
 }
@@ -55,7 +66,11 @@ if (Test-Path "C:\VirtualDisplayDriver") {
     $ans = Read-Host "ลบโฟลเดอร์ตั้งค่า C:\VirtualDisplayDriver ด้วยไหม? (y/N)"
     if ($ans -match "^[yY]") {
         Remove-Item -Path "C:\VirtualDisplayDriver" -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Host "  Deleted C:\VirtualDisplayDriver"
+        if (-not (Test-Path "C:\VirtualDisplayDriver")) {
+            Write-Host "  Deleted C:\VirtualDisplayDriver"
+        } else {
+            Write-Warning "  Could not delete C:\VirtualDisplayDriver (files may be in use until reboot)."
+        }
     } else {
         Write-Host "  Kept C:\VirtualDisplayDriver"
     }

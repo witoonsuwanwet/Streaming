@@ -44,15 +44,18 @@
     return out.slice(data.length);
   }
 
-  // [version, size, totalDataCW, ecPerBlock, blocks, alignmentCenters]
+  // [version, size, totalDataCW, ecPerBlock, blocks, alignmentCenters, versionInfo18]
   const VERSIONS = [
     null,
-    [1, 21, 19, 7, 1, []],
-    [2, 25, 34, 10, 1, [6, 18]],
-    [3, 29, 55, 15, 1, [6, 22]],
-    [4, 33, 80, 20, 1, [6, 26]],
-    [5, 37, 108, 26, 1, [6, 30]],
-    [6, 41, 136, 18, 2, [6, 34]],
+    [1, 21, 19, 7, 1, [], 0],
+    [2, 25, 34, 10, 1, [6, 18], 0],
+    [3, 29, 55, 15, 1, [6, 22], 0],
+    [4, 33, 80, 20, 1, [6, 26], 0],
+    [5, 37, 108, 26, 1, [6, 30], 0],
+    [6, 41, 136, 18, 2, [6, 34], 0],
+    [7, 45, 156, 20, 2, [6, 22, 38], 0x07c94],
+    [8, 49, 194, 24, 2, [6, 24, 42], 0x085bc],
+    [9, 53, 232, 30, 2, [6, 26, 46], 0x09a99],
   ];
 
   // Format info for ECC L (01), Mask 0 (000) -> 15-bit BCH(15,5) XOR 0x5412 = 0x77C4
@@ -69,7 +72,7 @@
     }
     if (!spec) return null;
 
-    const [, size, totalData, ecPerBlock, blocks, align] = spec;
+    const [ver, size, totalData, ecPerBlock, blocks, align, verInfo] = spec;
     const bits = [];
     const pushBits = (val, len) => {
       for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1);
@@ -146,7 +149,7 @@
       }
     }
 
-    // Reserve format areas + dark module
+    // Reserve format areas + dark module + Version 7..9 18-bit version information blocks
     for (let i = 0; i < 9; i++) {
       if (!isFunc[8][i]) setMod(8, i, false);
       if (!isFunc[i][8]) setMod(i, 8, false);
@@ -156,6 +159,16 @@
       setMod(size - 1 - i, 8, false);
     }
     setMod(size - 8, 8, true);
+
+    if (ver >= 7 && verInfo) {
+      for (let i = 0; i < 18; i++) {
+        const bit = ((verInfo >> i) & 1) === 1;
+        const a = Math.floor(i / 3);
+        const b = size - 11 + (i % 3);
+        setMod(a, b, bit);
+        setMod(b, a, bit);
+      }
+    }
 
     // Place data bits with mask 0: (r + c) % 2 === 0
     let bitIdx = 0;
@@ -188,8 +201,9 @@
     setMod(7, 8, fmtBit(6));
     for (let i = 0; i <= 5; i++) setMod(5 - i, 8, fmtBit(5 - i));
 
+    // Copy #2: top-right horizontal (bits 0..7) and bottom-left vertical bottom-to-top (bits 14..8 per ISO/IEC 18004 Fig. 25)
     for (let i = 0; i < 8; i++) setMod(8, size - 1 - i, fmtBit(i));
-    for (let i = 0; i < 7; i++) setMod(size - 7 + i, 8, fmtBit(14 - i));
+    for (let i = 0; i < 7; i++) setMod(size - 1 - i, 8, fmtBit(14 - i));
 
     return { size, mat };
   }
@@ -198,7 +212,7 @@
     const qr = encodeQR(text);
     if (!qr) return '';
     const { size, mat } = qr;
-    const quiet = 2;
+    const quiet = 4;
     const dim = size + quiet * 2;
     let paths = '';
     for (let r = 0; r < size; r++) {

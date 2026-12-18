@@ -4,7 +4,7 @@
   "webrtcHttpPort": 8889,
   "webrtcMediaPort": 8189,
   "encoder": "auto",
-  "h264Profile": "baseline",
+  "h264Profile": "high",
   "autoQuality": true,
   "onDemandEncoding": true,
   "networkMode": "auto",

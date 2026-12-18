@@ -153,17 +153,56 @@
   }
 
   async function apiPost(url, body = {}) {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const text = await res.text();
     try {
-      return JSON.parse(text);
-    } catch {
-      return { ok: false, error: text || `HTTP ${res.status}` };
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object') {
+          return { ...parsed, ok: res.ok && parsed.ok !== false, status: res.status };
+        }
+        return { ok: res.ok, status: res.status, data: parsed };
+      } catch {
+        return { ok: false, status: res.status, error: text || `HTTP ${res.status}` };
+      }
+    } catch (err) {
+      return { ok: false, status: 0, error: (err && err.message) || 'เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ' };
     }
+  }
+
+  function ensureResolutionOption(sel, width, height) {
+    if (!sel) return;
+    const w = Math.round(Number(width));
+    const h = Math.round(Number(height));
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 320 || h < 240) return;
+    const val = `${w}x${h}`;
+    if (!Array.from(sel.options).some((o) => o.value === val)) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = `${w}×${h} (Native)`;
+      sel.appendChild(opt);
+    }
+    sel.value = val;
+  }
+
+  function parseResolutionValue(val) {
+    const parts = String(val || '').split('x').map(Number);
+    const w = parts[0];
+    const h = parts[1];
+    if (Number.isFinite(w) && w >= 320 && Number.isFinite(h) && h >= 240) {
+      return { w: Math.round(w), h: Math.round(h) };
+    }
+    return null;
+  }
+
+  function clampBitrateKbps(val, fallback = 6000) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(500, Math.min(50000, Math.round(n)));
   }
 
   // ===== Tab Navigation =====
@@ -198,22 +237,27 @@
   });
 
   // ===== Displays List (Settings Tab) =====
+  let lastDisplaysSig = '';
   function renderDisplays(displays) {
-    const extCount = displays.filter((d) => !d.primary).length;
-    displaySummary.textContent = `จอภาพทั้งหมด ${displays.length} จอ (จอหลัก 1 · จอเสมือน ${extCount})`;
+    const list = Array.isArray(displays) ? displays : [];
+    const extCount = list.filter((d) => !d.primary).length;
+    displaySummary.textContent = `จอภาพทั้งหมด ${list.length} จอ (จอหลัก 1 · จอเสมือน ${extCount})`;
 
     if (!displayList) return;
-    if (!displays.length) {
+    const sig = list.map((d) => `${d.index}|${d.label}|${d.deviceName}|${d.primary ? 1 : 0}`).join(';;');
+    if (sig === lastDisplaysSig) return;
+    lastDisplaysSig = sig;
+    if (!list.length) {
       displayList.innerHTML = '<div class="empty-state">ไม่พบจอภาพ</div>';
       return;
     }
-    displayList.innerHTML = displays
+    displayList.innerHTML = list
       .map(
         (d) => `
       <div class="list-item">
         <div class="list-item-row">
-          <span><strong>[${d.index}]</strong> ${d.label}</span>
-          <span class="mono muted">${d.deviceName}</span>
+          <span><strong>[${escapeHtml(d.index)}]</strong> ${escapeHtml(d.label)}</span>
+          <span class="mono muted">${escapeHtml(d.deviceName)}</span>
         </div>
       </div>`
       )
@@ -221,128 +265,148 @@
   }
 
   // ===== Cast Lists (Cast Tab) =====
+  let lastBrowserTvSig = '';
+  let lastLanTvSig = '';
   function renderCastLists(browserTvs, discoveredTvs, screens, runtimeMode = 'extend') {
     const totalTvs = (browserTvs ? browserTvs.length : 0) + (discoveredTvs ? discoveredTvs.length : 0);
     tabTvCount.textContent = String(totalTvs);
     const displays = (lastState && lastState.displays) || [];
     const dupCfg = lastState && lastState.duplicate;
+    const screenList = Array.isArray(screens) ? screens : [];
 
     if (browserTvList) {
-      if (!browserTvs || browserTvs.length === 0) {
-        browserTvList.innerHTML = '<div class="empty-state">ยังไม่มีทีวีเปิดหน้าเว็บ (เมื่อทีวีเปิดลิงก์หลักจะปรากฏที่นี่ทันที)</div>';
-      } else {
-        browserTvList.innerHTML = browserTvs
-          .map((tv) => {
-            const extBtns = runtimeMode === 'duplicate'
-              ? ''
-              : screens
-                  .map((s) => {
-                    const tip = formatSourceSummary(s, displays);
-                    return `<button class="btn sm push-cast-btn ${tv.currentScreen === s.id ? 'primary' : 'ghost'}" data-sid="${escapeHtml(tv.sessionId)}" data-screen="${escapeHtml(s.id)}" title="${escapeHtml(tip)}">${escapeHtml(s.id.toUpperCase())}</button>`;
-                  })
-                  .join('');
-            const dupTip = formatSourceSummary(dupCfg, displays);
-            const dupBtn = `<button class="btn sm push-cast-btn ${tv.currentScreen === 'mirror' ? 'primary' : 'ghost'}" data-sid="${escapeHtml(tv.sessionId)}" data-screen="mirror" title="${escapeHtml(dupTip)}">Duplicate</button>`;
-            const curCfg = tv.currentScreen === 'mirror'
-              ? dupCfg
-              : screens.find((s) => s.id === tv.currentScreen);
-            const curSrcNote = curCfg ? ` · ${formatSourceSummary(curCfg, displays)}` : '';
-            const curLabel = tv.currentScreen === 'mirror'
-              ? `กำลังเปิด DUPLICATE${curSrcNote}`
-              : tv.currentScreen
-              ? `กำลังเปิด ${tv.currentScreen.toUpperCase()}${curSrcNote}`
-              : 'สแตนด์บาย';
-            return `
-            <div class="list-item">
-              <div class="list-item-row">
-                <strong>${escapeHtml(tv.deviceLabel)} <span class="mono muted">${escapeHtml(tv.ip)}</span></strong>
-                <span class="muted" style="max-width:55%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(curLabel)}">${escapeHtml(curLabel)}</span>
-              </div>
-              <div class="btn-row">
-                <button class="btn sm primary open-cast-picker-btn" data-kind="browser" data-sid="${escapeHtml(tv.sessionId)}" data-label="${escapeHtml(tv.deviceLabel)} (${escapeHtml(tv.ip)})" data-cur="${escapeHtml(tv.currentScreen || '')}">เลือกจอ / หน้าต่างที่จะ Cast</button>
-                ${dupBtn}
-                ${extBtns}
-                <button class="btn sm danger-ghost push-cast-btn" data-sid="${escapeHtml(tv.sessionId)}" data-screen="">หยุด</button>
-              </div>
-            </div>`;
-          })
-          .join('');
+      const bSig = JSON.stringify([
+        runtimeMode,
+        screenList.map((s) => [s.id, formatSourceSummary(s, displays)]),
+        dupCfg ? formatSourceSummary(dupCfg, displays) : '',
+        (browserTvs || []).map((tv) => [tv.sessionId, tv.deviceLabel, tv.ip, tv.currentScreen || '']),
+      ]);
+      if (bSig !== lastBrowserTvSig) {
+        lastBrowserTvSig = bSig;
+        if (!browserTvs || browserTvs.length === 0) {
+          browserTvList.innerHTML = '<div class="empty-state">ยังไม่มีทีวีเปิดหน้าเว็บ (เมื่อทีวีเปิดลิงก์หลักจะปรากฏที่นี่ทันที)</div>';
+        } else {
+          browserTvList.innerHTML = browserTvs
+            .map((tv) => {
+              const extBtns = runtimeMode === 'duplicate'
+                ? ''
+                : screenList
+                    .map((s) => {
+                      const tip = formatSourceSummary(s, displays);
+                      return `<button class="btn sm push-cast-btn ${tv.currentScreen === s.id ? 'primary' : 'ghost'}" data-sid="${escapeHtml(tv.sessionId)}" data-screen="${escapeHtml(s.id)}" title="${escapeHtml(tip)}">${escapeHtml(s.id.toUpperCase())}</button>`;
+                    })
+                    .join('');
+              const dupTip = formatSourceSummary(dupCfg, displays);
+              const dupBtn = `<button class="btn sm push-cast-btn ${tv.currentScreen === 'mirror' ? 'primary' : 'ghost'}" data-sid="${escapeHtml(tv.sessionId)}" data-screen="mirror" title="${escapeHtml(dupTip)}">Duplicate</button>`;
+              const curCfg = tv.currentScreen === 'mirror'
+                ? dupCfg
+                : screenList.find((s) => s.id === tv.currentScreen);
+              const curSrcNote = curCfg ? ` · ${formatSourceSummary(curCfg, displays)}` : '';
+              const curLabel = tv.currentScreen === 'mirror'
+                ? `กำลังเปิด DUPLICATE${curSrcNote}`
+                : tv.currentScreen
+                ? `กำลังเปิด ${tv.currentScreen.toUpperCase()}${curSrcNote}`
+                : 'สแตนด์บาย';
+              return `
+              <div class="list-item">
+                <div class="list-item-row">
+                  <strong>${escapeHtml(tv.deviceLabel)} <span class="mono muted">${escapeHtml(tv.ip)}</span></strong>
+                  <span class="muted" style="max-width:55%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(curLabel)}">${escapeHtml(curLabel)}</span>
+                </div>
+                <div class="btn-row">
+                  <button class="btn sm primary open-cast-picker-btn" data-kind="browser" data-sid="${escapeHtml(tv.sessionId)}" data-label="${escapeHtml(tv.deviceLabel)} (${escapeHtml(tv.ip)})" data-cur="${escapeHtml(tv.currentScreen || '')}">เลือกจอ / หน้าต่างที่จะ Cast</button>
+                  ${dupBtn}
+                  ${extBtns}
+                  <button class="btn sm danger-ghost push-cast-btn" data-sid="${escapeHtml(tv.sessionId)}" data-screen="">หยุด</button>
+                </div>
+              </div>`;
+            })
+            .join('');
 
-        browserTvList.querySelectorAll('.open-cast-picker-btn').forEach((btn) => {
-          btn.addEventListener('click', () => {
-            openCastPickerModal({
-              kind: 'browser',
-              sessionId: btn.dataset.sid,
-              label: btn.dataset.label,
-              currentScreen: btn.dataset.cur || '',
+          browserTvList.querySelectorAll('.open-cast-picker-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              openCastPickerModal({
+                kind: 'browser',
+                sessionId: btn.dataset.sid,
+                label: btn.dataset.label,
+                currentScreen: btn.dataset.cur || '',
+              });
             });
           });
-        });
 
-        browserTvList.querySelectorAll('.push-cast-btn').forEach((btn) => {
-          btn.addEventListener('click', async () => {
-            const res = await apiPost('/api/tvs/push-cast', {
-              sessionId: btn.dataset.sid,
-              screenId: btn.dataset.screen || null,
+          browserTvList.querySelectorAll('.push-cast-btn').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              const res = await apiPost('/api/tvs/push-cast', {
+                sessionId: btn.dataset.sid,
+                screenId: btn.dataset.screen || null,
+              });
+              toast(res.ok ? (btn.dataset.screen ? `สั่งแสดง ${btn.dataset.screen.toUpperCase()} บนทีวีแล้ว` : 'หยุดการ Cast แล้ว') : (res.error || 'สั่งงานไม่สำเร็จ'), !res.ok);
+              refreshStatus(true);
             });
-            toast(res.ok ? (btn.dataset.screen ? `สั่งแสดง ${btn.dataset.screen.toUpperCase()} บนทีวีแล้ว` : 'หยุดการ Cast แล้ว') : (res.error || 'สั่งงานไม่สำเร็จ'), !res.ok);
-            refreshStatus();
           });
-        });
+        }
       }
     }
 
     if (lanTvList) {
-      if (!discoveredTvs || discoveredTvs.length === 0) {
-        lanTvList.innerHTML = '<div class="empty-state">กด "สแกนหา TV ในวงแลน" เพื่อค้นหา Android TV / Smart TV</div>';
-      } else {
-        lanTvList.innerHTML = discoveredTvs
-          .map((tv) => {
-            const protos = (tv.protocols || []).join(' · ').toUpperCase() || 'LAN';
-            const dlnaExtBtns = runtimeMode === 'duplicate'
-              ? ''
-              : screens
-                  .map((s) => `<button class="btn sm ghost dlna-cast-btn" data-ip="${escapeHtml(tv.ip)}" data-screen="${escapeHtml(s.id)}">Cast ${escapeHtml(s.id.toUpperCase())}</button>`)
-                  .join('');
-            const ctrl = tv.canDlnaCast
-              ? `<div class="btn-row">
-                  <button class="btn sm primary open-cast-picker-btn" data-kind="dlna" data-ip="${escapeHtml(tv.ip)}" data-label="${escapeHtml(tv.name)} (${escapeHtml(tv.ip)})" data-cur="mirror">เลือกจอ / หน้าต่างที่จะ Cast</button>
-                  <button class="btn sm ghost dlna-cast-btn" data-ip="${escapeHtml(tv.ip)}" data-screen="mirror">Cast Duplicate</button>
-                  ${dlnaExtBtns}
-                  <button class="btn sm danger-ghost dlna-cast-btn" data-ip="${escapeHtml(tv.ip)}" data-screen="">หยุด</button>
-                </div>`
-              : `<div class="muted">${escapeHtml(protos)} — เปิด Browser บนทีวีเข้าลิงก์หลักเพื่อควบคุมผ่าน Offline Push-Cast</div>`;
-            return `
-            <div class="list-item">
-              <div class="list-item-row">
-                <strong>${escapeHtml(tv.name)}</strong>
-                <span class="mono muted">${escapeHtml(tv.ip)} · ${escapeHtml(tv.model)}</span>
-              </div>
-              ${ctrl}
-            </div>`;
-          })
-          .join('');
+      const lSig = JSON.stringify([
+        runtimeMode,
+        screenList.map((s) => s.id),
+        (discoveredTvs || []).map((tv) => [tv.ip, tv.name, tv.model, Boolean(tv.canDlnaCast), tv.protocols || []]),
+      ]);
+      if (lSig !== lastLanTvSig) {
+        lastLanTvSig = lSig;
+        if (!discoveredTvs || discoveredTvs.length === 0) {
+          lanTvList.innerHTML = '<div class="empty-state">กด "สแกนหา TV ในวงแลน" เพื่อค้นหา Android TV / Smart TV</div>';
+        } else {
+          lanTvList.innerHTML = discoveredTvs
+            .map((tv) => {
+              const protos = (tv.protocols || []).join(' · ').toUpperCase() || 'LAN';
+              const dlnaExtBtns = runtimeMode === 'duplicate'
+                ? ''
+                : screenList
+                    .map((s) => `<button class="btn sm ghost dlna-cast-btn" data-ip="${escapeHtml(tv.ip)}" data-screen="${escapeHtml(s.id)}">Cast ${escapeHtml(s.id.toUpperCase())}</button>`)
+                    .join('');
+              const ctrl = tv.canDlnaCast
+                ? `<div class="btn-row">
+                    <button class="btn sm primary open-cast-picker-btn" data-kind="dlna" data-ip="${escapeHtml(tv.ip)}" data-label="${escapeHtml(tv.name)} (${escapeHtml(tv.ip)})" data-cur="mirror">เลือกจอ / หน้าต่างที่จะ Cast</button>
+                    <button class="btn sm ghost dlna-cast-btn" data-ip="${escapeHtml(tv.ip)}" data-screen="mirror">Cast Duplicate</button>
+                    ${dlnaExtBtns}
+                    <button class="btn sm danger-ghost dlna-cast-btn" data-ip="${escapeHtml(tv.ip)}" data-screen="">หยุด</button>
+                  </div>`
+                : `<div class="muted">${escapeHtml(protos)} — เปิด Browser บนทีวีเข้าลิงก์หลักเพื่อควบคุมผ่าน Offline Push-Cast</div>`;
+              return `
+              <div class="list-item">
+                <div class="list-item-row">
+                  <strong>${escapeHtml(tv.name)}</strong>
+                  <span class="mono muted">${escapeHtml(tv.ip)} · ${escapeHtml(tv.model)}</span>
+                </div>
+                ${ctrl}
+              </div>`;
+            })
+            .join('');
 
-        lanTvList.querySelectorAll('.open-cast-picker-btn').forEach((btn) => {
-          btn.addEventListener('click', () => {
-            openCastPickerModal({
-              kind: 'dlna',
-              ip: btn.dataset.ip,
-              label: btn.dataset.label,
-              currentScreen: btn.dataset.cur || 'mirror',
+          lanTvList.querySelectorAll('.open-cast-picker-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              openCastPickerModal({
+                kind: 'dlna',
+                ip: btn.dataset.ip,
+                label: btn.dataset.label,
+                currentScreen: btn.dataset.cur || 'mirror',
+              });
             });
           });
-        });
 
-        lanTvList.querySelectorAll('.dlna-cast-btn').forEach((btn) => {
-          btn.addEventListener('click', async () => {
-            const res = await apiPost('/api/tvs/dlna-cast', {
-              ip: btn.dataset.ip,
-              screenId: btn.dataset.screen || null,
+          lanTvList.querySelectorAll('.dlna-cast-btn').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              const res = await apiPost('/api/tvs/dlna-cast', {
+                ip: btn.dataset.ip,
+                screenId: btn.dataset.screen || null,
+              });
+              toast(res.ok ? `ส่งสัญญาณไปยัง ${btn.dataset.ip} แล้ว` : (res.error || 'ส่งสัญญาณไม่สำเร็จ'), !res.ok);
             });
-            toast(res.ok ? `ส่งสัญญาณไปยัง ${btn.dataset.ip} แล้ว` : (res.error || 'ส่งสัญญาณไม่สำเร็จ'), !res.ok);
           });
-        });
+        }
       }
     }
   }
@@ -460,12 +524,24 @@
     if (subEl) {
       if (isOnThisScreen) {
         const fsNote = win.fullscreen ? ' (เต็มจอ)' : '';
-        subEl.innerHTML = `<i class="win-mini-live-dot"></i><span>กำลังฉายบนจอ ${targetDispIdx}${fsNote} · คลิกเปลี่ยนโปรแกรม</span>`;
+        const nextKey = `live:${targetDispIdx}:${fsNote}`;
+        if (subEl.dataset.subKey !== nextKey) {
+          subEl.dataset.subKey = nextKey;
+          subEl.innerHTML = `<i class="win-mini-live-dot"></i><span>กำลังฉายบนจอ ${escapeHtml(targetDispIdx)}${fsNote} · คลิกเปลี่ยนโปรแกรม</span>`;
+        }
       } else if (win.minimized) {
-        subEl.textContent = `ย่อหน้าต่างอยู่ (จอ ${win.displayIndex}) · กดส่งฉายเพื่อขยายและย้าย`;
+        const nextText = `ย่อหน้าต่างอยู่ (จอ ${win.displayIndex}) · กดส่งฉายเพื่อขยายและย้าย`;
+        if (subEl.dataset.subKey !== nextText) {
+          subEl.dataset.subKey = nextText;
+          subEl.textContent = nextText;
+        }
       } else {
         const fsNote = win.fullscreen ? ' · เต็มจอ' : '';
-        subEl.textContent = `อยู่ที่จอ ${win.displayIndex} (${win.width}×${win.height}${fsNote}) · คลิกเปลี่ยนโปรแกรม`;
+        const nextText = `อยู่ที่จอ ${win.displayIndex} (${win.width}×${win.height}${fsNote}) · คลิกเปลี่ยนโปรแกรม`;
+        if (subEl.dataset.subKey !== nextText) {
+          subEl.dataset.subKey = nextText;
+          subEl.textContent = nextText;
+        }
       }
     }
 
@@ -699,8 +775,10 @@
     });
   }
 
+  let winModalSeq = 0;
   async function openWinPreviewModal(screenId) {
     if (!winPreviewModal) return;
+    const mySeq = ++winModalSeq;
     winModalState.open = true;
     winModalState.screenId = screenId;
     if (winModalSearch) winModalSearch.value = '';
@@ -710,13 +788,16 @@
     }
     thumbVersion++;
     await refreshWindowsList(false);
+    if (!winModalState.open || winModalSeq !== mySeq) return;
     renderWinPreviewModalGrid(true);
   }
 
   btnWinModalClose?.addEventListener('click', closeWinPreviewModal);
   btnWinModalRefresh?.addEventListener('click', async () => {
+    const mySeq = ++winModalSeq;
     thumbVersion++;
     await refreshWindowsList(true);
+    if (!winModalState.open || winModalSeq !== mySeq) return;
     renderWinPreviewModalGrid(true);
   });
   winModalSearch?.addEventListener('input', () => renderWinPreviewModalGrid(false));
@@ -735,6 +816,8 @@
   const draggingVolumes = new Set();
   const mixerDebounceTimers = new Map();
   const controlTouchAt = new Map();
+  window.addEventListener('pointerup', () => draggingVolumes.clear());
+  window.addEventListener('pointercancel', () => draggingVolumes.clear());
 
   function getScreenConfigById(screenId) {
     if (!lastState) return null;
@@ -923,7 +1006,7 @@
 
   // ===== TV Screen Cards (Minimal Progressive Disclosure) =====
   function readCardConfig(screenId, enabled, forceManual = false) {
-    const [w, h] = document.getElementById(`res-${screenId}`).value.split('x').map(Number);
+    const resParsed = parseResolutionValue(document.getElementById(`res-${screenId}`).value);
     const body = {
       name: document.getElementById(`name-${screenId}`).value,
       sourceType: 'display',
@@ -932,10 +1015,13 @@
       enabled,
     };
     if (forceManual) {
-      body.width = w;
-      body.height = h;
-      body.fps = Number(document.getElementById(`fps-${screenId}`).value);
-      body.bitrateKbps = Number(document.getElementById(`br-${screenId}`).value);
+      if (resParsed) {
+        body.width = resParsed.w;
+        body.height = resParsed.h;
+      }
+      const fpsVal = Number(document.getElementById(`fps-${screenId}`).value);
+      body.fps = Number.isFinite(fpsVal) && fpsVal > 0 ? Math.max(15, Math.min(120, Math.round(fpsVal))) : 60;
+      body.bitrateKbps = clampBitrateKbps(document.getElementById(`br-${screenId}`).value, 6000);
       body.manualQuality = true;
     }
     return body;
@@ -1083,7 +1169,7 @@
 
       dispEl.value = String(s.displayIndex);
       document.getElementById(`cap-${s.id}`).value = s.captureMode || 'auto';
-      document.getElementById(`res-${s.id}`).value = `${s.width}x${s.height}`;
+      ensureResolutionOption(document.getElementById(`res-${s.id}`), s.width, s.height);
       document.getElementById(`fps-${s.id}`).value = String(s.fps);
       syncWinPreviewCard(s.id, s.displayIndex, false);
       bindScreenControlHandlers(s.id);
@@ -1123,25 +1209,25 @@
 
       dispEl.addEventListener('change', async () => {
         const cur = lastState && lastState.screens.find((x) => x.id === s.id);
-        await apiPost(`/api/screens/${s.id}`, {
+        const res = await apiPost(`/api/screens/${s.id}`, {
           sourceType: 'display',
           displayIndex: Number(dispEl.value),
           enabled: cur ? cur.enabled : true,
         });
-        toast(`เปลี่ยนจอต้นทางของ ${s.id.toUpperCase()} แล้ว`);
-        refreshStatus();
+        toast(res.ok ? `เปลี่ยนจอต้นทางของ ${s.id.toUpperCase()} แล้ว` : (res.error || 'เปลี่ยนจอต้นทางไม่สำเร็จ'), !res.ok);
+        refreshStatus(true);
       });
 
       document.getElementById(`btn-start-${s.id}`).addEventListener('click', async () => {
-        await apiPost(`/api/screens/${s.id}`, readCardConfig(s.id, true, false));
-        toast(`เปิดสตรีม ${s.id.toUpperCase()} แล้ว`);
-        refreshStatus();
+        const res = await apiPost(`/api/screens/${s.id}`, readCardConfig(s.id, true, false));
+        toast(res.ok ? `เปิดสตรีม ${s.id.toUpperCase()} แล้ว` : (res.error || 'เปิดสตรีมไม่สำเร็จ'), !res.ok);
+        refreshStatus(true);
       });
 
       document.getElementById(`btn-stop-${s.id}`).addEventListener('click', async () => {
-        await apiPost(`/api/screens/${s.id}/stop`);
-        toast(`หยุด ${s.id.toUpperCase()} แล้ว`);
-        refreshStatus();
+        const res = await apiPost(`/api/screens/${s.id}/stop`);
+        toast(res.ok ? `หยุด ${s.id.toUpperCase()} แล้ว` : (res.error || 'หยุดสตรีมไม่สำเร็จ'), !res.ok);
+        refreshStatus(true);
       });
 
       document.getElementById(`btn-browser-${s.id}`).addEventListener('click', async () => {
@@ -1151,9 +1237,9 @@
       });
 
       document.getElementById(`btn-unlock-${s.id}`).addEventListener('click', async () => {
-        await apiPost(`/api/locks/${s.id}/force-unlock`);
-        toast(`ปลดล็อก ${s.id.toUpperCase()} แล้ว`);
-        refreshStatus();
+        const res = await apiPost(`/api/locks/${s.id}/force-unlock`);
+        toast(res.ok ? `ปลดล็อก ${s.id.toUpperCase()} แล้ว` : (res.error || 'ปลดล็อกไม่สำเร็จ'), !res.ok);
+        refreshStatus(true);
       });
 
       document.getElementById(`btn-adv-${s.id}`).addEventListener('click', () => {
@@ -1167,25 +1253,44 @@
       });
 
       document.getElementById(`btn-apply-${s.id}`).addEventListener('click', async () => {
-        await apiPost(`/api/screens/${s.id}`, readCardConfig(s.id, true, true));
-        toast(`บันทึกค่าละเอียดของ ${s.id.toUpperCase()} แล้ว`);
-        refreshStatus();
+        const res = await apiPost(`/api/screens/${s.id}`, readCardConfig(s.id, true, true));
+        toast(res.ok ? `บันทึกค่าละเอียดของ ${s.id.toUpperCase()} แล้ว` : (res.error || 'บันทึกค่าไม่สำเร็จ'), !res.ok);
+        refreshStatus(true);
       });
 
       document.getElementById(`btn-auto-qual-${s.id}`).addEventListener('click', async () => {
-        await apiPost(`/api/screens/${s.id}`, { manualQuality: false, enabled: true });
-        toast(`${s.id.toUpperCase()} กลับไปใช้โหมด Auto แล้ว`);
-        refreshStatus();
+        const res = await apiPost(`/api/screens/${s.id}`, { manualQuality: false, enabled: true });
+        toast(res.ok ? `${s.id.toUpperCase()} กลับไปใช้โหมด Auto แล้ว` : (res.error || 'เปลี่ยนโหมด Auto ไม่สำเร็จ'), !res.ok);
+        refreshStatus(true);
       });
 
       const delEl = document.getElementById(`btn-del-${s.id}`);
       if (delEl) {
         delEl.addEventListener('click', async () => {
-          await fetch(`/api/screens/${s.id}`, { method: 'DELETE' });
+          try {
+            const resp = await fetch(`/api/screens/${s.id}`, { method: 'DELETE' });
+            let data = {};
+            try { data = await resp.json(); } catch {}
+            if (!resp.ok || data.ok === false) {
+              toast(data.error || `ลบ ${s.id.toUpperCase()} ไม่สำเร็จ`, true);
+              return;
+            }
+          } catch {
+            toast(`ลบ ${s.id.toUpperCase()} ไม่สำเร็จ`, true);
+            return;
+          }
+          clearTimeout(mixerDebounceTimers.get(s.id));
+          mixerDebounceTimers.delete(s.id);
+          draggingVolumes.delete(s.id);
+          controlTouchAt.delete(s.id);
+          selectedWinByScreen.delete(s.id);
+          for (const key of Array.from(winToggleOverride.keys())) {
+            if (key.startsWith(`${s.id}:`)) winToggleOverride.delete(key);
+          }
           openDrawers.delete(s.id);
           renderedSignature = '';
           toast(`ลบ ${s.id.toUpperCase()} แล้ว`);
-          refreshStatus();
+          refreshStatus(true);
         });
       }
     });
@@ -1251,7 +1356,7 @@
       const unlockBtn = document.getElementById(`btn-unlock-${s.id}`);
       if (lockInfo && unlockBtn) {
         if (s.lock) {
-          lockInfo.innerHTML = `<span class="viewer-locked">ล็อกโดย ${s.lock.deviceLabel} (${s.lock.clientIp})</span>`;
+          lockInfo.innerHTML = `<span class="viewer-locked">ล็อกโดย ${escapeHtml(s.lock.deviceLabel)} (${escapeHtml(s.lock.clientIp)})</span>`;
           unlockBtn.classList.remove('hidden');
         } else {
           lockInfo.textContent = s.viewers > 0 ? `ผู้ชม ${s.viewers} เครื่อง` : 'ว่าง · พร้อมให้ TV เลือก';
@@ -1283,10 +1388,20 @@
   }
 
   // ===== Poll Status =====
-  async function refreshStatus() {
+  let statusPollSeq = 0;
+  let statusPollInFlight = false;
+  let lastAudioDevSig = '';
+  let lastEncoderSig = '';
+
+  async function refreshStatus(force = false) {
+    if (statusPollInFlight && !force) return;
+    const mySeq = ++statusPollSeq;
+    statusPollInFlight = true;
     try {
       const res = await fetch('/api/status', { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (mySeq !== statusPollSeq) return;
       lastState = data;
       if (Array.isArray(data.windows) && data.windows.length > 0) {
         cachedWindows = data.windows;
@@ -1322,9 +1437,15 @@
           chkMuteHostSpeaker.checked = Boolean(data.audio.muteHostSpeaker);
         }
         if (document.activeElement !== selAudioEnabled) selAudioEnabled.value = data.audio.enabled ? 'true' : 'false';
-        if (selAudioDevice.options.length <= 1 && data.audio.devices) {
+        if (data.audio.devices) {
           const opts = [{ id: 'default', name: 'อุปกรณ์เสียงหลัก (Default)' }, ...data.audio.devices];
-          selAudioDevice.innerHTML = opts.map((d) => `<option value="${d.id}">${d.name}${d.isDefault ? ' (หลัก)' : ''}</option>`).join('');
+          const devSig = JSON.stringify(opts.map((d) => [d.id, d.name, Boolean(d.isDefault)]));
+          if (devSig !== lastAudioDevSig && document.activeElement !== selAudioDevice) {
+            lastAudioDevSig = devSig;
+            selAudioDevice.innerHTML = opts
+              .map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}${d.isDefault ? ' (หลัก)' : ''}</option>`)
+              .join('');
+          }
         }
         if (document.activeElement !== selAudioDevice) selAudioDevice.value = data.audio.device || 'default';
       }
@@ -1342,15 +1463,25 @@
         ? realAddrs.map((a) => `${a.interface}: ${a.address}`).join('  ·  ')
         : `Offline LAN · ${(data.detectedNetworkType || 'wifi').toUpperCase()}`) + mdnsHint;
 
-      if (selEncoder.options.length === 0 && data.encoder) {
-        const opts = [{ id: 'auto', label: `Auto (${data.encoder.active})` }, ...data.encoder.available];
-        selEncoder.innerHTML = opts.map((o) => `<option value="${o.id}">${o.label}</option>`).join('');
+      if (data.encoder) {
+        const opts = [{ id: 'auto', label: `Auto (${data.encoder.active})` }, ...(data.encoder.available || [])];
+        const encSig = JSON.stringify(opts.map((o) => [o.id, o.label]));
+        if (encSig !== lastEncoderSig && document.activeElement !== selEncoder) {
+          lastEncoderSig = encSig;
+          selEncoder.innerHTML = opts.map((o) => `<option value="${escapeHtml(o.id)}">${escapeHtml(o.label)}</option>`).join('');
+        }
       }
       if (document.activeElement !== selEncoder) selEncoder.value = data.encoder.configured || 'auto';
-      if (document.activeElement !== selProfile) selProfile.value = data.h264Profile || 'baseline';
+      if (document.activeElement !== selProfile) selProfile.value = data.h264Profile || 'high';
       if (document.activeElement !== selNetMode) selNetMode.value = data.networkMode || 'auto';
       if (document.activeElement !== chkAutoQuality) chkAutoQuality.checked = data.autoQuality !== false;
       if (document.activeElement !== chkOnDemand) chkOnDemand.checked = data.onDemandEncoding !== false;
+      const btnEventMode = document.getElementById('btn-event-mode');
+      if (btnEventMode) {
+        const isEv = data.networkMode === 'event';
+        btnEventMode.className = `btn sm ${isEv ? 'primary' : 'ghost'}`;
+        btnEventMode.textContent = isEv ? 'โหมดอีเวนต์: เปิดอยู่ (1080p ประหยัดเน็ต)' : 'โหมดอีเวนต์ (1080p ประหยัดเน็ต)';
+      }
 
       renderDisplays(data.displays);
       renderCastLists(data.browserTvs, data.discoveredTvs, data.screens, data.runtimeMode);
@@ -1366,7 +1497,9 @@
       }
       updateCardsLive(data.screens, data.displays);
     } catch {
-      stEngine.className = 'status-item err';
+      if (mySeq === statusPollSeq) stEngine.className = 'status-item err';
+    } finally {
+      if (mySeq === statusPollSeq) statusPollInFlight = false;
     }
   }
 
@@ -1433,7 +1566,7 @@
     if (dupCap && document.activeElement !== dupCap) dupCap.value = dup.captureMode || 'auto';
     if (dupAudio && document.activeElement !== dupAudio) dupAudio.value = dup.audioMode || 'system';
     if (dupAllowCtrl && document.activeElement !== dupAllowCtrl) dupAllowCtrl.checked = Boolean(dup.allowControl);
-    if (dupRes && document.activeElement !== dupRes) dupRes.value = `${dup.width || 1920}x${dup.height || 1080}`;
+    if (dupRes && document.activeElement !== dupRes) ensureResolutionOption(dupRes, dup.width || 1920, dup.height || 1080);
     if (dupFps && document.activeElement !== dupFps) dupFps.value = String(dup.fps || 60);
     if (dupBr && document.activeElement !== dupBr) dupBr.value = String(dup.bitrateKbps || 6000);
 
@@ -1478,8 +1611,8 @@
       const cnt = dup.connectedDevices || dup.viewers || 0;
       const mirrorUrl = (data.network && data.network.mirrorUrl) || '/mirror';
       dupViewers.innerHTML = cnt > 0
-        ? `<span class="viewer-locked">กำลังแชร์ให้ ${cnt} เครื่องพร้อมกัน</span> · <span class="mono">${mirrorUrl}</span>`
-        : `พร้อมแชร์ไม่จำกัดเครื่อง · <span class="mono">${mirrorUrl}</span>`;
+        ? `<span class="viewer-locked">กำลังแชร์ให้ ${cnt} เครื่องพร้อมกัน</span> · <span class="mono">${escapeHtml(mirrorUrl)}</span>`
+        : `พร้อมแชร์ไม่จำกัดเครื่อง · <span class="mono">${escapeHtml(mirrorUrl)}</span>`;
     }
 
     syncScreenControlUi('mirror', dup, false);
@@ -1558,8 +1691,9 @@
     }
   }
 
-  function updateStandbyPreviewClock() {
+  function updateStandbyPreviewClock(force = false) {
     if (!standbyPreviewClock) return;
+    if (!force && (document.hidden || !standbyConfigCard || standbyConfigCard.classList.contains('hidden'))) return;
     try {
       const now = new Date();
       const timeStr = now.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', hour12: false });
@@ -1569,8 +1703,8 @@
       standbyPreviewClock.textContent = 'LIVE CLOCK';
     }
   }
-  updateStandbyPreviewClock();
-  setInterval(updateStandbyPreviewClock, 15000);
+  updateStandbyPreviewClock(true);
+  setInterval(() => updateStandbyPreviewClock(false), 15000);
 
   function renderStandbyPreview() {
     if (!standbyPreviewStage) return;
@@ -1668,9 +1802,12 @@
     if (!standbyConfigCard) return;
     const opening = standbyConfigCard.classList.contains('hidden');
     standbyConfigCard.classList.toggle('hidden', !opening);
-    if (opening && lastState && lastState.standby) {
-      standbyFormDirty = false;
-      updateStandbyConfigUi(lastState.standby);
+    if (opening) {
+      updateStandbyPreviewClock(true);
+      if (lastState && lastState.standby) {
+        standbyFormDirty = false;
+        updateStandbyConfigUi(lastState.standby);
+      }
     }
   });
 
@@ -1724,15 +1861,22 @@
       return;
     }
     const reader = new FileReader();
+    reader.onerror = () => {
+      toast('อ่านไฟล์โลโก้ไม่สำเร็จ', true);
+    };
     reader.onload = async () => {
       const dataUrl = String(reader.result || '');
+      const prevLogoSrc = standbyPreviewLogo ? standbyPreviewLogo.src : '';
       if (standbyPreviewLogo) standbyPreviewLogo.src = dataUrl;
       const res = await apiPost('/api/standby/config', { logoDataUrl: dataUrl });
       if (res.ok && res.standby) {
         updateStandbyConfigUi(res.standby);
         toast('อัปโหลดและเปลี่ยนโลโก้หน้าจอพักเรียบร้อยแล้ว');
-        refreshStatus();
+        refreshStatus(true);
       } else {
+        lastStandbyLogoKey = '';
+        if (standbyPreviewLogo && prevLogoSrc) standbyPreviewLogo.src = prevLogoSrc;
+        if (lastState && lastState.standby) updateStandbyConfigUi(lastState.standby);
         toast(res.error || 'อัปโหลดโลโก้ไม่สำเร็จ', true);
       }
     };
@@ -1772,43 +1916,48 @@
     });
   }
 
+  let dupSrcSeq = 0;
+
   if (btnDupSrcDisplay) {
     btnDupSrcDisplay.addEventListener('click', async () => {
+      dupSrcSeq++;
       draftWindowPicker.delete('mirror');
       btnDupSrcDisplay.classList.add('active');
       if (btnDupSrcWindow) btnDupSrcWindow.classList.remove('active');
       if (dupDispWrap) dupDispWrap.classList.remove('hidden');
       if (dupWinWrap) dupWinWrap.classList.add('hidden');
-      await apiPost('/api/duplicate', {
+      const res = await apiPost('/api/duplicate', {
         sourceType: 'display',
         displayIndex: Number(dupDisp ? dupDisp.value : 0),
         enabled: true,
       });
-      toast('Duplicate สลับเป็นแชร์จอทั้งหมดแล้ว');
-      refreshStatus();
+      toast(res.ok ? 'Duplicate สลับเป็นแชร์จอทั้งหมดแล้ว' : (res.error || 'สลับแหล่งภาพไม่สำเร็จ'), !res.ok);
+      refreshStatus(true);
     });
   }
 
   if (btnDupSrcWindow) {
     btnDupSrcWindow.addEventListener('click', async () => {
+      const mySeq = ++dupSrcSeq;
       draftWindowPicker.add('mirror');
       btnDupSrcWindow.classList.add('active');
       if (btnDupSrcDisplay) btnDupSrcDisplay.classList.remove('active');
       if (dupDispWrap) dupDispWrap.classList.add('hidden');
       if (dupWinWrap) dupWinWrap.classList.remove('hidden');
       await refreshWindowsList(false);
+      if (mySeq !== dupSrcSeq || !draftWindowPicker.has('mirror')) return;
       const dup = lastState && lastState.duplicate;
       if (dup && dup.windowHwnd && cachedWindows.some((w) => w.hwnd.toUpperCase() === dup.windowHwnd.toUpperCase())) {
         draftWindowPicker.delete('mirror');
-        await apiPost('/api/duplicate', {
+        const res = await apiPost('/api/duplicate', {
           sourceType: 'window',
           windowHwnd: dup.windowHwnd,
           windowTitle: dup.windowTitle,
           windowProcess: dup.windowProcess,
           enabled: true,
         });
-        toast('Duplicate สลับเป็นแชร์หน้าต่างโปรแกรมแล้ว');
-        refreshStatus();
+        toast(res.ok ? 'Duplicate สลับเป็นแชร์หน้าต่างโปรแกรมแล้ว' : (res.error || 'สลับแหล่งภาพไม่สำเร็จ'), !res.ok);
+        refreshStatus(true);
       }
     });
   }
@@ -1905,18 +2054,21 @@
   }
 
   document.getElementById('btn-dup-apply')?.addEventListener('click', async () => {
-    const [w, h] = dupRes.value.split('x').map(Number);
-    await apiPost('/api/duplicate', {
+    const resParsed = parseResolutionValue(dupRes ? dupRes.value : '');
+    const payload = {
       captureMode: dupCap ? dupCap.value : 'auto',
-      width: w,
-      height: h,
-      fps: Number(dupFps.value),
-      bitrateKbps: Number(dupBr.value),
+      fps: Number(dupFps.value) || 60,
+      bitrateKbps: clampBitrateKbps(dupBr ? dupBr.value : 6000, 6000),
       manualQuality: true,
       enabled: true,
-    });
-    toast('บันทึกค่าละเอียดของ Duplicate แล้ว');
-    refreshStatus();
+    };
+    if (resParsed) {
+      payload.width = resParsed.w;
+      payload.height = resParsed.h;
+    }
+    const res = await apiPost('/api/duplicate', payload);
+    toast(res.ok ? 'บันทึกค่าละเอียดของ Duplicate แล้ว' : (res.error || 'บันทึกค่า Duplicate ไม่สำเร็จ'), !res.ok);
+    refreshStatus(true);
   });
 
   // ===== Cast Source Picker Modal (Entire Screen OR Specific Program Window) =====
@@ -2034,8 +2186,11 @@
     }
   }
 
+  let castModalSeq = 0;
+
   async function openCastPickerModal({ kind, sessionId = '', ip = '', label = '', currentScreen = '' }) {
     if (!castModal) return;
+    const mySeq = ++castModalSeq;
     castModalState.open = true;
     castModalState.kind = kind;
     castModalState.sessionId = sessionId;
@@ -2075,6 +2230,7 @@
       castModalList.innerHTML = '<div class="empty-state">กำลังโหลดรายการจอภาพและหน้าต่างโปรแกรม...</div>';
     }
     await refreshWindowsList(false);
+    if (!castModalState.open || castModalSeq !== mySeq) return;
     renderCastModalList();
   }
 
@@ -2136,19 +2292,24 @@
   }
 
   btnModalTabDisplay?.addEventListener('click', () => {
+    castModalSeq++;
     castModalState.mode = 'display';
     renderCastModalList();
   });
 
   btnModalTabWindow?.addEventListener('click', async () => {
+    const mySeq = ++castModalSeq;
     castModalState.mode = 'window';
     renderCastModalList();
     await refreshWindowsList(false);
+    if (!castModalState.open || castModalSeq !== mySeq || castModalState.mode !== 'window') return;
     renderCastModalList();
   });
 
   btnModalRefresh?.addEventListener('click', async () => {
+    const mySeq = ++castModalSeq;
     await refreshWindowsList(true);
+    if (!castModalState.open || castModalSeq !== mySeq) return;
     renderCastModalList();
   });
 
@@ -2419,9 +2580,10 @@
 
   btnAddTv.addEventListener('click', async () => {
     toast('กำลังเพิ่มจอ TV...');
-    await apiPost('/api/screens', { enabled: true });
+    const res = await apiPost('/api/screens', { enabled: true });
+    if (!res.ok) toast(res.error || 'เพิ่มจอ TV ไม่สำเร็จ', true);
     renderedSignature = '';
-    refreshStatus();
+    refreshStatus(true);
   });
 
   btnVddSync.addEventListener('click', () => {
@@ -2431,26 +2593,39 @@
 
   btnVddRescue.addEventListener('click', async () => {
     const res = await apiPost('/api/vdd/rescue');
+    if (!res.ok) {
+      toast(res.error || 'ดึงหน้าต่างกลับไม่สำเร็จ', true);
+      return;
+    }
     toast(res.rescued > 0 ? `ดึงโปรแกรมกลับจอหลัก ${res.rescued} หน้าต่าง` : 'ไม่มีหน้าต่างค้างบนจอเสมือน');
   });
 
   btnVddClear.addEventListener('click', () => applyVddCount(0, false));
 
+  function getCurrentVddCount() {
+    if (lastState && lastState.vdd && Number.isFinite(Number(lastState.vdd.configuredCount))) {
+      return Math.max(0, Number(lastState.vdd.configuredCount));
+    }
+    return lastState && Array.isArray(lastState.displays)
+      ? lastState.displays.filter((d) => !d.primary).length
+      : 0;
+  }
+
   btnVddAdd.addEventListener('click', () => {
-    const cur = lastState ? lastState.displays.filter((d) => !d.primary).length : 0;
+    const cur = getCurrentVddCount();
     applyVddCount(Math.min(10, cur + 1), false);
   });
 
   btnVddSub.addEventListener('click', () => {
-    const cur = lastState ? lastState.displays.filter((d) => !d.primary).length : 0;
+    const cur = getCurrentVddCount();
     applyVddCount(Math.max(0, cur - 1), false);
   });
 
   btnRefreshDisplays.addEventListener('click', async () => {
-    await apiPost('/api/displays/refresh');
+    const res = await apiPost('/api/displays/refresh');
     renderedSignature = '';
-    toast('รีเฟรชรายการจอแล้ว');
-    refreshStatus();
+    toast(res.ok ? 'รีเฟรชรายการจอแล้ว' : (res.error || 'รีเฟรชรายการจอไม่สำเร็จ'), !res.ok);
+    refreshStatus(true);
   });
 
   btnScanTvs.addEventListener('click', async () => {
@@ -2470,33 +2645,49 @@
   });
 
   btnSaveGlobal.addEventListener('click', async () => {
-    await apiPost('/api/settings/global', {
+    const res = await apiPost('/api/settings/global', {
       encoder: selEncoder.value,
       h264Profile: selProfile.value,
       networkMode: selNetMode.value,
       autoQuality: chkAutoQuality.checked,
       onDemandEncoding: chkOnDemand.checked,
     });
-    toast('บันทึกการตั้งค่ารวมแล้ว');
-    refreshStatus();
+    toast(res.ok ? 'บันทึกการตั้งค่ารวมแล้ว' : (res.error || 'บันทึกการตั้งค่ารวมไม่สำเร็จ'), !res.ok);
+    refreshStatus(true);
   });
 
   chkAutoQuality.addEventListener('change', async () => {
-    await apiPost('/api/settings/global', { autoQuality: chkAutoQuality.checked });
-    toast(chkAutoQuality.checked ? 'เปิดปรับคุณภาพ Auto แล้ว' : 'เปลี่ยนเป็นโหมด Manual แล้ว');
-    refreshStatus();
+    const res = await apiPost('/api/settings/global', { autoQuality: chkAutoQuality.checked });
+    toast(res.ok ? (chkAutoQuality.checked ? 'เปิดปรับคุณภาพ Auto แล้ว' : 'เปลี่ยนเป็นโหมด Manual แล้ว') : (res.error || 'บันทึกไม่สำเร็จ'), !res.ok);
+    refreshStatus(true);
   });
 
   chkOnDemand.addEventListener('change', async () => {
-    await apiPost('/api/settings/global', { onDemandEncoding: chkOnDemand.checked });
-    toast(chkOnDemand.checked ? 'เปิดโหมด On-Demand แล้ว' : 'เปิดสตรีมตลอดเวลาแล้ว');
-    refreshStatus();
+    const res = await apiPost('/api/settings/global', { onDemandEncoding: chkOnDemand.checked });
+    toast(res.ok ? (chkOnDemand.checked ? 'เปิดโหมด On-Demand แล้ว' : 'เปิดสตรีมตลอดเวลาแล้ว') : (res.error || 'บันทึกไม่สำเร็จ'), !res.ok);
+    refreshStatus(true);
   });
 
   selNetMode.addEventListener('change', async () => {
-    await apiPost('/api/settings/global', { networkMode: selNetMode.value });
-    toast('อัปเดตโหมดเครือข่ายแล้ว');
-    refreshStatus();
+    const res = await apiPost('/api/settings/global', { networkMode: selNetMode.value });
+    toast(res.ok ? 'อัปเดตโหมดเครือข่ายแล้ว' : (res.error || 'อัปเดตไม่สำเร็จ'), !res.ok);
+    refreshStatus(true);
+  });
+
+  document.getElementById('btn-event-mode')?.addEventListener('click', async () => {
+    const isCurrentlyEvent = lastState && lastState.networkMode === 'event';
+    const nextMode = isCurrentlyEvent ? 'auto' : 'event';
+    const payload = isCurrentlyEvent
+      ? { networkMode: 'auto' }
+      : { networkMode: 'event', autoQuality: true, h264Profile: 'high' };
+    const res = await apiPost('/api/settings/global', payload);
+    toast(
+      res.ok
+        ? (isCurrentlyEvent ? 'ปิดโหมดอีเวนต์ (กลับสู่โหมดอัตโนมัติ) แล้ว' : 'เปิดโหมดอีเวนต์แล้ว (1080p30 High VBR · กินเน็ตต่ำมาก)')
+        : (res.error || 'สลับโหมดอีเวนต์ไม่สำเร็จ'),
+      !res.ok
+    );
+    refreshStatus(true);
   });
 
   if (chkMuteHostSpeaker) {
@@ -2509,33 +2700,35 @@
         chkMuteHostSpeaker.checked = !mute;
         toast(res.error || 'สลับอุปกรณ์เสียงไม่สำเร็จ', true);
       }
-      refreshStatus();
+      refreshStatus(true);
     });
   }
 
   btnSaveAudio.addEventListener('click', async () => {
-    await apiPost('/api/settings/audio', {
+    const res = await apiPost('/api/settings/audio', {
       enabled: selAudioEnabled.value === 'true',
       device: selAudioDevice.value,
     });
-    toast('บันทึกการตั้งค่าเสียงแล้ว');
-    refreshStatus();
+    toast(res.ok ? 'บันทึกการตั้งค่าเสียงแล้ว' : (res.error || 'บันทึกการตั้งค่าเสียงไม่สำเร็จ'), !res.ok);
+    refreshStatus(true);
   });
 
   if (selStartupVdd) {
     selStartupVdd.addEventListener('change', async () => {
       const count = Number(selStartupVdd.value) || 0;
-      await apiPost('/api/vdd/settings', { startupVirtualCount: count });
-      toast(count > 0 ? `ตั้งค่าสร้างจอเสมือนเริ่มต้น ${count} จอตอนเปิดระบบแล้ว` : 'ปิดการสร้างจอเสมือนอัตโนมัติตอนเปิดระบบแล้ว');
+      const res = await apiPost('/api/vdd/settings', { startupVirtualCount: count });
+      toast(res.ok ? (count > 0 ? `ตั้งค่าสร้างจอเสมือนเริ่มต้น ${count} จอตอนเปิดระบบแล้ว` : 'ปิดการสร้างจอเสมือนอัตโนมัติตอนเปิดระบบแล้ว') : (res.error || 'บันทึกไม่สำเร็จ'), !res.ok);
     });
   }
 
   chkAutoSyncVdd.addEventListener('change', async () => {
-    await apiPost('/api/vdd/settings', { autoSyncVdd: chkAutoSyncVdd.checked });
+    const res = await apiPost('/api/vdd/settings', { autoSyncVdd: chkAutoSyncVdd.checked });
+    if (!res.ok) toast(res.error || 'บันทึกไม่สำเร็จ', true);
   });
 
   chkAutoCleanupVdd.addEventListener('change', async () => {
-    await apiPost('/api/vdd/settings', { autoCleanupVddOnExit: chkAutoCleanupVdd.checked });
+    const res = await apiPost('/api/vdd/settings', { autoCleanupVddOnExit: chkAutoCleanupVdd.checked });
+    if (!res.ok) toast(res.error || 'บันทึกไม่สำเร็จ', true);
   });
 
   document.querySelectorAll('.preset-btn').forEach((btn) => {
@@ -2544,13 +2737,21 @@
       const w = Number(btn.dataset.w);
       const h = Number(btn.dataset.h);
       const fps = Number(btn.dataset.fps);
-      const br = Number(btn.dataset.br);
-      for (const s of lastState.screens) {
-        await apiPost(`/api/screens/${s.id}`, { width: w, height: h, fps, bitrateKbps: br, manualQuality: true, enabled: s.enabled });
+      const br = clampBitrateKbps(btn.dataset.br, 6000);
+      let hadError = false;
+      if (lastState.runtimeMode !== 'duplicate') {
+        for (const s of (lastState.screens || [])) {
+          const r = await apiPost(`/api/screens/${s.id}`, { width: w, height: h, fps, bitrateKbps: br, manualQuality: true, enabled: s.enabled });
+          if (!r.ok) hadError = true;
+        }
+      }
+      if (lastState.duplicate && (lastState.runtimeMode === 'duplicate' || lastState.duplicate.enabled)) {
+        const r = await apiPost('/api/duplicate', { width: w, height: h, fps, bitrateKbps: br, manualQuality: true, enabled: lastState.duplicate.enabled });
+        if (!r.ok) hadError = true;
       }
       renderedSignature = '';
-      toast(`ตั้งทุกจอเป็น ${w}×${h}@${fps} (${(br / 1000).toFixed(1)}M) แล้ว`);
-      refreshStatus();
+      toast(hadError ? 'บางจอไม่สามารถบันทึก Preset ได้' : `ตั้งทุกจอเป็น ${w}×${h}@${fps} (${(br / 1000).toFixed(1)}M) แล้ว`, hadError);
+      refreshStatus(true);
     });
   });
 

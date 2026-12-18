@@ -5,9 +5,37 @@ const http = require('http');
 const crypto = require('crypto');
 const { URL } = require('url');
 const { spawn } = require('child_process');
-const { getPrimaryLanIp } = require('./network');
+const { getLanAddresses, getPrimaryLanIp } = require('./network');
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const MAX_WS_PAYLOAD_BYTES = 16 * 1024;
+const MAX_XML_BYTES = 256 * 1024;
+const MAX_CONCURRENT_TS_STREAMS = 8;
+
+function isLoopbackOrInvalidHost(host) {
+  const h = String(host || '').toLowerCase();
+  return !h || h === 'localhost' || h === '::1' || h.startsWith('127.') || h === '0.0.0.0' || h.startsWith('169.254.');
+}
+
+function ipToUint32(ip) {
+  const p = String(ip).split('.').map((n) => Number(n) & 255);
+  if (p.length !== 4) return 0;
+  return (((p[0] << 24) >>> 0) + (p[1] << 16) + (p[2] << 8) + p[3]) >>> 0;
+}
+
+function pickLocalIpForTarget(targetIp) {
+  const addrs = getLanAddresses().filter((a) => !a.isVirtual);
+  if (targetIp && addrs.length > 0) {
+    const tInt = ipToUint32(targetIp);
+    for (const a of addrs) {
+      const mInt = ipToUint32(a.netmask || '255.255.255.0');
+      if (mInt && (ipToUint32(a.address) & mInt) === (tInt & mInt)) {
+        return a.address;
+      }
+    }
+  }
+  return getPrimaryLanIp();
+}
 
 function encodeWsText(text) {
   const buf = Buffer.from(text, 'utf8');
@@ -154,12 +182,27 @@ function parseMdnsResponse(buf, remoteIp) {
   };
 }
 
-function fetchXml(urlStr, timeoutMs = 2000) {
+function fetchXml(urlStr, expectedHost, timeoutMs = 2000) {
   return new Promise((resolve) => {
     try {
+      const u = new URL(urlStr);
+      if (u.protocol !== 'http:') return resolve('');
+      if (isLoopbackOrInvalidHost(u.hostname)) return resolve('');
+      if (expectedHost && u.hostname !== expectedHost) return resolve('');
+
       const req = http.get(urlStr, { timeout: timeoutMs }, (res) => {
         const chunks = [];
-        res.on('data', (c) => chunks.push(c));
+        let totalBytes = 0;
+        res.on('data', (c) => {
+          totalBytes += c.length;
+          if (totalBytes > MAX_XML_BYTES) {
+            req.destroy();
+            resolve('');
+            return;
+          }
+          chunks.push(c);
+        });
+        res.on('error', () => resolve(''));
         res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
       });
       req.on('error', () => resolve(''));
@@ -178,6 +221,18 @@ function xmlTag(xml, tag) {
   return m ? m[1].trim() : '';
 }
 
+function extractAvTransportService(xml) {
+  const svcBlocks = xml.match(/<service\b[^>]*>[\s\S]*?<\/service>/gi) || [];
+  for (const block of svcBlocks) {
+    const svcType = xmlTag(block, 'serviceType');
+    if (svcType && /AVTransport/i.test(svcType)) {
+      const ctrlUrl = xmlTag(block, 'controlURL');
+      if (ctrlUrl) return { serviceType: svcType, controlURL: ctrlUrl };
+    }
+  }
+  return null;
+}
+
 function escapeXml(str) {
   return str
     .replace(/&/g, '&amp;')
@@ -186,9 +241,17 @@ function escapeXml(str) {
     .replace(/"/g, '&quot;');
 }
 
-function sendSoapAction(controlUrl, serviceType, action, bodyXml) {
+function sendSoapAction(controlUrl, serviceType, action, bodyXml, expectedHost = null) {
   return new Promise((resolve, reject) => {
-    const u = new URL(controlUrl);
+    let u;
+    try {
+      u = new URL(controlUrl);
+    } catch {
+      return reject(new Error('Invalid UPnP control URL'));
+    }
+    if (u.protocol !== 'http:' || isLoopbackOrInvalidHost(u.hostname) || (expectedHost && u.hostname !== expectedHost)) {
+      return reject(new Error('Blocked unsafe UPnP control URL'));
+    }
     const envelope = `<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   <s:Body>
@@ -213,7 +276,10 @@ function sendSoapAction(controlUrl, serviceType, action, bodyXml) {
       },
       (res) => {
         let out = '';
-        res.on('data', (c) => (out += c));
+        res.on('data', (c) => {
+          if (out.length < 4096) out += c.toString('utf8').slice(0, 4096 - out.length);
+        });
+        res.on('error', reject);
         res.on('end', () => {
           if (res.statusCode >= 200 && res.statusCode < 300) {
             resolve({ ok: true, status: res.statusCode });
@@ -247,11 +313,13 @@ class TvCaster {
 
     this.discoveredTvs = new Map(); // ip -> tv object
     this.browserTvs = new Map();    // sessionId -> { socket, sessionId, ip, deviceLabel, currentScreen, connectedAt }
+    this.tsProcs = new Set();       // active FFmpeg MPEG-TS processes (cleaned up on stopAll)
+    this.scanPromise = null;
     this.lastScanAt = 0;
   }
 
   // ===== 1. Browser Presence WebSocket (/ws/presence) =====
-  handlePresenceUpgrade(req, socket, { sessionId, deviceLabel, clientIp }) {
+  handlePresenceUpgrade(req, socket, { sessionId, deviceLabel, clientIp }, head = null) {
     const key = req.headers['sec-websocket-key'];
     if (!key || !sessionId) {
       socket.destroy();
@@ -270,19 +338,29 @@ class TvCaster {
         `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
     );
 
+    // Destroy any stale socket previously registered under the same sessionId
+    const prevEntry = this.browserTvs.get(sessionId);
+    if (prevEntry && prevEntry.socket && prevEntry.socket !== socket) {
+      try { prevEntry.socket.destroy(); } catch {}
+    }
+
+    const safeLabel = String(deviceLabel || 'TV Browser').trim().slice(0, 40) || 'TV Browser';
     const entry = {
       socket,
       sessionId,
       ip: clientIp,
-      deviceLabel: deviceLabel || 'TV Browser',
+      deviceLabel: safeLabel,
       currentScreen: null,
       connectedAt: Date.now(),
     };
     this.browserTvs.set(sessionId, entry);
 
-    let buffer = Buffer.alloc(0);
-    socket.on('data', (chunk) => {
-      buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+    let buffer = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+    const processBuffer = () => {
+      if (buffer.length > MAX_WS_PAYLOAD_BYTES * 2) {
+        socket.end();
+        return;
+      }
       while (buffer.length >= 2) {
         const opcode = buffer[0] & 0x0f;
         const masked = (buffer[1] & 0x80) !== 0;
@@ -294,8 +372,17 @@ class TvCaster {
           offset = 4;
         } else if (payloadLen === 127) {
           if (buffer.length < 10) return;
-          payloadLen = Number(buffer.readBigUInt64BE(2));
+          const big = buffer.readBigUInt64BE(2);
+          if (big > BigInt(MAX_WS_PAYLOAD_BYTES)) {
+            socket.end();
+            return;
+          }
+          payloadLen = Number(big);
           offset = 10;
+        }
+        if (payloadLen > MAX_WS_PAYLOAD_BYTES) {
+          socket.end();
+          return;
         }
         const maskSize = masked ? 4 : 0;
         const total = offset + maskSize + payloadLen;
@@ -313,21 +400,35 @@ class TvCaster {
         if (opcode === 0x8) {
           socket.end();
           return;
+        } else if (opcode === 0x9) {
+          if (!socket.destroyed && socket.writable) {
+            const pong = payload.subarray(0, 125);
+            const hdr = Buffer.from([0x8A, pong.length]);
+            try { socket.write(Buffer.concat([hdr, pong])); } catch {}
+          }
         } else if (opcode === 0x1) {
           try {
             const msg = JSON.parse(payload.toString('utf8'));
             if (msg.type === 'state') {
-              entry.currentScreen = msg.screenId || null;
-              if (msg.deviceLabel) entry.deviceLabel = msg.deviceLabel;
+              const sid = typeof msg.screenId === 'string' && /^(tv\d+|mirror)$/.test(msg.screenId) ? msg.screenId : null;
+              entry.currentScreen = sid;
+              if (typeof msg.deviceLabel === 'string' && msg.deviceLabel.trim()) {
+                entry.deviceLabel = msg.deviceLabel.trim().slice(0, 40);
+              }
             } else if (msg.type === 'ping') {
               // Bidirectional Wi-Fi keepalive echo so Android TV / SoftAP never sleeps on idle
-              if (!socket.destroyed && socket.writable) {
-                socket.write(encodeWsText(JSON.stringify({ type: 'pong', ts: msg.ts || Date.now() })));
+              if (!socket.destroyed && socket.writable && socket.writableLength < 65536) {
+                socket.write(encodeWsText(JSON.stringify({ type: 'pong', ts: Number(msg.ts) || Date.now() })));
               }
             }
           } catch {}
         }
       }
+    };
+    if (buffer.length > 0) processBuffer();
+    socket.on('data', (chunk) => {
+      buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+      processBuffer();
     });
 
     const cleanup = () => {
@@ -348,14 +449,18 @@ class TvCaster {
     const payload = screenId
       ? JSON.stringify({ type: 'cast', screenId })
       : JSON.stringify({ type: 'stop-cast' });
-    entry.socket.write(encodeWsText(payload));
-    return { ok: true };
+    try {
+      entry.socket.write(encodeWsText(payload));
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'TV Browser write failed' };
+    }
   }
 
   broadcastJson(obj) {
     const frame = encodeWsText(JSON.stringify(obj));
     for (const entry of this.browserTvs.values()) {
-      if (entry && entry.socket && !entry.socket.destroyed && entry.socket.writable) {
+      if (entry && entry.socket && !entry.socket.destroyed && entry.socket.writable && entry.socket.writableLength < 65536) {
         try { entry.socket.write(frame); } catch {}
       }
     }
@@ -373,8 +478,17 @@ class TvCaster {
 
   // ===== 2. LAN TV Discovery (mDNS + SSDP/UPnP — 100% Offline) =====
   async scanLanTvs(durationMs = 2200) {
+    if (this.scanPromise) return this.scanPromise;
+    this.scanPromise = this._scanLanTvsImpl(durationMs).finally(() => {
+      this.scanPromise = null;
+    });
+    return this.scanPromise;
+  }
+
+  async _scanLanTvsImpl(durationMs = 2200) {
     const found = new Map();
     const pendingFetches = [];
+    const realAddrs = getLanAddresses().filter((a) => !a.isVirtual);
 
     // A. SSDP M-SEARCH (UPnP MediaRenderer & DIAL Smart TVs)
     const ssdpSock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
@@ -388,6 +502,7 @@ class TvCaster {
       const text = msg.toString('utf8');
       const locMatch = text.match(/LOCATION:\s*(http:\/\/[^\r\n]+)/i);
       const ip = rinfo.address;
+      if (isLoopbackOrInvalidHost(ip)) return;
       if (!found.has(ip)) {
         found.set(ip, {
           id: `lan-${ip}`,
@@ -403,21 +518,25 @@ class TvCaster {
       if (locMatch) {
         const locUrl = locMatch[1].trim();
         pendingFetches.push(
-          fetchXml(locUrl).then((xml) => {
+          fetchXml(locUrl, ip).then((xml) => {
             if (!xml) return;
             const fn = xmlTag(xml, 'friendlyName');
             const model = xmlTag(xml, 'modelName') || xmlTag(xml, 'manufacturer');
-            if (fn) tv.name = fn;
-            if (model) tv.model = model;
+            if (fn) tv.name = fn.slice(0, 80);
+            if (model) tv.model = model.slice(0, 80);
 
-            // Locate AVTransport controlURL for 100% offline DLNA casting
-            const svcRegex = /<service>[\s\S]*?<serviceType>([^<]*AVTransport[^<]*)<\/serviceType>[\s\S]*?<controlURL>([^<]+)<\/controlURL>[\s\S]*?<\/service>/i;
-            const m = xml.match(svcRegex);
-            if (m) {
-              tv.avServiceType = m[1].trim();
-              const base = new URL(locUrl);
-              tv.avTransportUrl = new URL(m[2].trim(), `${base.protocol}//${base.host}`).toString();
-              if (!tv.protocols.includes('dlna')) tv.protocols.push('dlna');
+            // Locate AVTransport controlURL safely inside its own <service> block
+            const svc = extractAvTransportService(xml);
+            if (svc) {
+              try {
+                const base = new URL(locUrl);
+                const resolved = new URL(svc.controlURL, `${base.protocol}//${base.host}`);
+                if (resolved.protocol === 'http:' && resolved.hostname === ip && !isLoopbackOrInvalidHost(resolved.hostname)) {
+                  tv.avServiceType = svc.serviceType;
+                  tv.avTransportUrl = resolved.toString();
+                  if (!tv.protocols.includes('dlna')) tv.protocols.push('dlna');
+                }
+              } catch {}
             } else if (!tv.protocols.includes('dial')) {
               tv.protocols.push('dial');
             }
@@ -428,15 +547,25 @@ class TvCaster {
 
     try {
       ssdpSock.bind(0, () => {
-        for (const st of ssdpTargets) {
-          const pkt = Buffer.from(
-            'M-SEARCH * HTTP/1.1\r\n' +
-              'HOST: 239.255.255.250:1900\r\n' +
-              'MAN: "ssdp:discover"\r\n' +
-              'MX: 2\r\n' +
-              `ST: ${st}\r\n\r\n`
-          );
-          ssdpSock.send(pkt, 1900, '239.255.255.250', () => {});
+        const sendTargets = () => {
+          for (const st of ssdpTargets) {
+            const pkt = Buffer.from(
+              'M-SEARCH * HTTP/1.1\r\n' +
+                'HOST: 239.255.255.250:1900\r\n' +
+                'MAN: "ssdp:discover"\r\n' +
+                'MX: 2\r\n' +
+                `ST: ${st}\r\n\r\n`
+            );
+            try { ssdpSock.send(pkt, 1900, '239.255.255.250', () => {}); } catch {}
+          }
+        };
+        if (realAddrs.length > 0) {
+          for (const a of realAddrs) {
+            try { ssdpSock.setMulticastInterface(a.address); } catch {}
+            sendTargets();
+          }
+        } else {
+          sendTargets();
         }
       });
     } catch {}
@@ -446,15 +575,17 @@ class TvCaster {
     mdnsSock.on('error', () => {});
     mdnsSock.on('message', (msg, rinfo) => {
       const parsed = parseMdnsResponse(msg, rinfo.address);
-      if (!parsed) return;
+      if (!parsed || isLoopbackOrInvalidHost(parsed.ip)) return;
       const existing = found.get(parsed.ip);
       if (existing) {
-        if (parsed.name && !parsed.name.startsWith('Android TV (')) existing.name = parsed.name;
-        if (parsed.model) existing.model = parsed.model;
+        if (parsed.name && !parsed.name.startsWith('Android TV (')) existing.name = parsed.name.slice(0, 80);
+        if (parsed.model) existing.model = parsed.model.slice(0, 80);
         if (!existing.protocols.includes('googlecast')) existing.protocols.push('googlecast');
       } else {
         found.set(parsed.ip, {
           ...parsed,
+          name: String(parsed.name || '').slice(0, 80),
+          model: String(parsed.model || '').slice(0, 80),
           avTransportUrl: null,
           avServiceType: null,
         });
@@ -464,7 +595,16 @@ class TvCaster {
     try {
       mdnsSock.bind(0, () => {
         const q = buildMdnsPtrQuery('_googlecast._tcp.local');
-        mdnsSock.send(q, 5353, '224.0.0.251', () => {});
+        if (realAddrs.length > 0) {
+          for (const a of realAddrs) {
+            try {
+              mdnsSock.setMulticastInterface(a.address);
+              mdnsSock.send(q, 5353, '224.0.0.251', () => {});
+            } catch {}
+          }
+        } else {
+          try { mdnsSock.send(q, 5353, '224.0.0.251', () => {}); } catch {}
+        }
       });
     } catch {}
 
@@ -496,12 +636,12 @@ class TvCaster {
       throw new Error('TV นี้ไม่รองรับ UPnP/DLNA AVTransport — แนะนำให้เปิด Browser บน TV แล้วใช้ปุ่ม Push-Cast ด้านบนแทน (Offline 100%)');
     }
 
-    const hostIp = getPrimaryLanIp();
+    const hostIp = pickLocalIpForTarget(tvIp);
     const streamUrl = `http://${hostIp}:${this.httpPort}/cast/${screenId}.ts`;
     const didl = escapeXml(
       `<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">` +
         `<item id="0" parentID="-1" restricted="1">` +
-        `<dc:title>LAN Extend ${screenId.toUpperCase()}</dc:title>` +
+        `<dc:title>LAN Extend ${escapeXml(screenId.toUpperCase())}</dc:title>` +
         `<upnp:class>object.item.videoItem.videoBroadcast</upnp:class>` +
         `<res protocolInfo="http-get:*:video/mp2t:DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000">${streamUrl}</res>` +
         `</item></DIDL-Lite>`
@@ -511,14 +651,16 @@ class TvCaster {
       tv.avTransportUrl,
       tv.avServiceType,
       'SetAVTransportURI',
-      `<InstanceID>0</InstanceID><CurrentURI>${escapeXml(streamUrl)}</CurrentURI><CurrentURIMetaData>${didl}</CurrentURIMetaData>`
+      `<InstanceID>0</InstanceID><CurrentURI>${escapeXml(streamUrl)}</CurrentURI><CurrentURIMetaData>${didl}</CurrentURIMetaData>`,
+      tv.ip
     );
 
     await sendSoapAction(
       tv.avTransportUrl,
       tv.avServiceType,
       'Play',
-      `<InstanceID>0</InstanceID><Speed>1</Speed>`
+      `<InstanceID>0</InstanceID><Speed>1</Speed>`,
+      tv.ip
     );
 
     return { ok: true, streamUrl };
@@ -527,20 +669,39 @@ class TvCaster {
   async stopDlnaCast(tvIp) {
     const tv = this.discoveredTvs.get(tvIp);
     if (!tv || !tv.avTransportUrl) return { ok: false };
-    await sendSoapAction(tv.avTransportUrl, tv.avServiceType, 'Stop', '<InstanceID>0</InstanceID>');
+    await sendSoapAction(tv.avTransportUrl, tv.avServiceType, 'Stop', '<InstanceID>0</InstanceID>', tv.ip);
     return { ok: true };
   }
 
   // ===== 4. Zero-Reencode HTTP MPEG-TS Stream (/cast/tv1.ts) for DLNA / TV Players =====
   serveHttpTsStream(req, res, screenId) {
-    const tapUrl = `http://127.0.0.1:${this.webrtcHttpPort}/tap/${screenId}`;
-    res.writeHead(200, {
+    const headers = {
       'Content-Type': 'video/mp2t',
       'Cache-Control': 'no-cache, no-store',
       Connection: 'keep-alive',
       'transferMode.dlna.org': 'Streaming',
       'contentFeatures.dlna.org': 'DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000',
-    });
+    };
+    if (req.method === 'HEAD') {
+      res.writeHead(200, headers);
+      res.end();
+      return;
+    }
+    if (this.tsProcs.size >= MAX_CONCURRENT_TS_STREAMS) {
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      res.end('Too many concurrent DLNA streams');
+      return;
+    }
+
+    const tapUrl = `http://127.0.0.1:${this.webrtcHttpPort}/tap/${screenId}`;
+    res.writeHead(200, headers);
+
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.HTTP_PROXY;
+    delete cleanEnv.http_proxy;
+    delete cleanEnv.HTTPS_PROXY;
+    delete cleanEnv.https_proxy;
+    cleanEnv.NO_PROXY = '127.0.0.1,localhost';
 
     const proc = spawn(
       this.ffmpegPath,
@@ -559,22 +720,35 @@ class TvCaster {
         '-f', 'mpegts',
         'pipe:1',
       ],
-      { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }
+      { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, env: cleanEnv }
     );
+    this.tsProcs.add(proc);
 
-    proc.stdout.pipe(res);
-
+    let cleaned = false;
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      this.tsProcs.delete(proc);
       try { proc.kill('SIGKILL'); } catch {}
+      if (!res.writableEnded) {
+        try { res.end(); } catch {}
+      }
     };
+
+    proc.on('error', cleanup);
+    proc.stdout.on('error', cleanup);
+    res.on('error', cleanup);
     req.on('close', cleanup);
     res.on('close', cleanup);
-    proc.on('exit', () => {
-      if (!res.writableEnded) res.end();
-    });
+    proc.on('exit', cleanup);
+    proc.stdout.pipe(res);
   }
 
   stopAll() {
+    for (const proc of Array.from(this.tsProcs)) {
+      try { proc.kill('SIGKILL'); } catch {}
+    }
+    this.tsProcs.clear();
     for (const e of this.browserTvs.values()) {
       try { e.socket.destroy(); } catch {}
     }

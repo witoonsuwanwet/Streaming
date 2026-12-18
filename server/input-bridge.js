@@ -6,6 +6,10 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const MAX_WS_PAYLOAD_BYTES = 16 * 1024;
+const MAX_WS_BUFFER_BYTES = 32 * 1024;
+const MAX_AGENT_QUEUE_BYTES = 16 * 1024;
+const HEARTBEAT_THROTTLE_MS = 3000;
 
 function encodeWsFrame(opcode, payload) {
   const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
@@ -29,16 +33,30 @@ function encodeWsFrame(opcode, payload) {
   return Buffer.concat([header, buf]);
 }
 
+function rejectUpgrade(socket, statusLine) {
+  try {
+    socket.end(`${statusLine}\r\nConnection: close\r\n\r\n`);
+  } catch {}
+  const t = setTimeout(() => {
+    try { socket.destroy(); } catch {}
+  }, 1000);
+  if (t.unref) t.unref();
+}
+
 class InputBridge {
   constructor({ rootDir, manager, lockManager = null }) {
     this.agentPath = path.join(rootDir, 'bin', 'input-agent.exe');
     this.manager = manager;
     this.lockManager = lockManager;
     this.proc = null;
+    this.procStartedAt = 0;
+    this.restartBackoffMs = 1000;
+    this.restartTimer = null;
+    this.releaseTimers = new Set();
     this.stopping = false;
     this.enabled = true;
     this.missingWarned = false;
-    this.clients = new Map(); // socket -> { screenId, sessionId }
+    this.clients = new Map(); // socket -> { screenId, sessionId, isSpecial }
   }
 
   start() {
@@ -55,6 +73,10 @@ class InputBridge {
       windowsHide: true,
     });
     this.proc = proc;
+    this.procStartedAt = Date.now();
+    if (proc.stdin) {
+      proc.stdin.on('error', () => {});
+    }
     proc.on('error', (err) => {
       if (this.proc === proc) this.proc = null;
       if (!this.missingWarned) {
@@ -64,9 +86,17 @@ class InputBridge {
     });
     proc.on('exit', () => {
       if (this.proc === proc) this.proc = null;
-      if (!this.stopping) {
-        setTimeout(() => this.start(), 1000);
+      if (this.stopping) return;
+      if (Date.now() - this.procStartedAt > 10000) {
+        this.restartBackoffMs = 1000;
+      } else {
+        this.restartBackoffMs = Math.min(10000, this.restartBackoffMs * 2);
       }
+      clearTimeout(this.restartTimer);
+      this.restartTimer = setTimeout(() => {
+        this.restartTimer = null;
+        if (!this.stopping && this.clients.size > 0) this.start();
+      }, this.restartBackoffMs);
     });
   }
 
@@ -74,6 +104,10 @@ class InputBridge {
     if (!this.enabled) return;
     if (!this.proc) this.start();
     if (!this.proc || !this.proc.stdin || !this.proc.stdin.writable) return;
+    // Drop high-frequency pointer moves if stdin queue backs up to prevent input lag/OOM
+    if (cmdObj && cmdObj.t === 'move' && this.proc.stdin.writableLength > MAX_AGENT_QUEUE_BYTES) {
+      return;
+    }
     try {
       this.proc.stdin.write(JSON.stringify(cmdObj) + '\n');
     } catch {}
@@ -132,49 +166,58 @@ class InputBridge {
   _handleCommand(screenId, msg, isSpecial = false) {
     if (!msg || typeof msg.t !== 'string') return;
 
+    if (msg.t === 'reset') {
+      this.sendToAgent({ t: 'reset' });
+      return;
+    }
+
     if (msg.t === 'text' && typeof msg.text === 'string' && msg.text.length > 0) {
       this.sendToAgent({ t: 'text', text: msg.text.slice(0, 512) });
       return;
     }
 
-    if (msg.t === 'key' && typeof msg.key === 'string') {
+    if (msg.t === 'key' && typeof msg.key === 'string' && msg.key.length > 0 && msg.key.length <= 32) {
       // Block Windows Meta key from normal remote TV clients so they cannot push windows across monitors
       if (!isSpecial && (msg.key === 'Meta' || msg.key === 'OS')) return;
-      this.sendToAgent({
+      const cmd = {
         t: 'key',
         key: msg.key,
         ctrl: Boolean(msg.ctrl),
         alt: Boolean(msg.alt),
         shift: Boolean(msg.shift),
-      });
+      };
+      if (typeof msg.code === 'string' && msg.code.length > 0 && msg.code.length <= 32) {
+        cmd.code = msg.code;
+      }
+      this.sendToAgent(cmd);
       return;
     }
 
     if (['move', 'down', 'up', 'click', 'dblclick', 'wheel'].includes(msg.t)) {
+      const btn = Number.isFinite(Number(msg.btn)) ? Math.max(0, Math.min(2, Math.trunc(Number(msg.btn)))) : 0;
+      const rawDy = Number(msg.dy);
+      const dy = Number.isFinite(rawDy) ? Math.max(-2400, Math.min(2400, Math.round(rawDy))) : 0;
+
       // Unified Multi-Screen Wall mode: direct unrestricted virtual-desktop coordinates across ALL screens
-      // so users can smoothly drag programs from Display 0 -> TV 1 -> TV 2 -> TV 3 in a single browser window!
-      if (screenId === 'wall' && typeof msg.vx === 'number' && typeof msg.vy === 'number') {
+      if (screenId === 'wall' && isSpecial && Number.isFinite(msg.vx) && Number.isFinite(msg.vy)) {
         this.sendToAgent({
           t: msg.t,
-          x: Math.round(msg.vx),
-          y: Math.round(msg.vy),
-          btn: Number(msg.btn) || 0,
-          dy: Number(msg.dy) || 0,
+          x: Math.max(-32768, Math.min(32768, Math.round(msg.vx))),
+          y: Math.max(-32768, Math.min(32768, Math.round(msg.vy))),
+          btn,
+          dy,
         });
         return;
       }
 
       // Single-screen or window mode: strictly clamped INSIDE that screen/window's bounds (2px inner margin)
-      const nx = Math.max(0, Math.min(1, Number(msg.nx) || 0));
-      const ny = Math.max(0, Math.min(1, Number(msg.ny) || 0));
+      const rawNx = Number(msg.nx);
+      const rawNy = Number(msg.ny);
+      if (!Number.isFinite(rawNx) || !Number.isFinite(rawNy)) return;
+      const nx = Math.max(0, Math.min(1, rawNx));
+      const ny = Math.max(0, Math.min(1, rawNy));
       const { x, y } = this._mapNormalizedToPoint(screenId, nx, ny);
-      this.sendToAgent({
-        t: msg.t,
-        x,
-        y,
-        btn: Number(msg.btn) || 0,
-        dy: Number(msg.dy) || 0,
-      });
+      this.sendToAgent({ t: msg.t, x, y, btn, dy });
     }
   }
 
@@ -194,17 +237,19 @@ class InputBridge {
     return false;
   }
 
-  handleUpgrade(req, socket, screenId, sessionId = null, isSpecial = false) {
+  handleUpgrade(req, socket, screenId, sessionId = null, isSpecial = false, head = null) {
+    if (screenId === 'wall' && !isSpecial) {
+      rejectUpgrade(socket, 'HTTP/1.1 403 Forbidden');
+      return;
+    }
     if (screenId === 'mirror') {
       const dupCfg = this.manager.getDuplicateConfig();
       if (!isSpecial && !dupCfg.allowControl) {
-        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-        socket.destroy();
+        rejectUpgrade(socket, 'HTTP/1.1 403 Forbidden');
         return;
       }
     } else if (!isSpecial && screenId !== 'wall' && this.lockManager && !this.lockManager.isOwner(screenId, sessionId)) {
-      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-      socket.destroy();
+      rejectUpgrade(socket, 'HTTP/1.1 403 Forbidden');
       return;
     }
 
@@ -229,13 +274,17 @@ class InputBridge {
     if (!this.proc) this.start();
     this.clients.set(socket, { screenId, sessionId, isSpecial });
 
-    let buffer = Buffer.alloc(0);
+    let buffer = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+    let lastHeartbeatAt = 0;
 
-    socket.on('data', (chunk) => {
-      if (!isSpecial && screenId !== 'wall' && screenId !== 'mirror' && this.lockManager && sessionId) {
-        this.lockManager.heartbeat(screenId, sessionId);
+    const processBuffer = () => {
+      if (buffer.length > MAX_WS_BUFFER_BYTES) {
+        try {
+          if (socket.writable) socket.write(encodeWsFrame(0x8, Buffer.from([0x03, 0xf1]))); // 1009 Too Big
+        } catch {}
+        socket.end();
+        return;
       }
-      buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
 
       while (buffer.length >= 2) {
         const b0 = buffer[0];
@@ -251,8 +300,24 @@ class InputBridge {
           offset = 4;
         } else if (payloadLen === 127) {
           if (buffer.length < 10) return;
-          payloadLen = Number(buffer.readBigUInt64BE(2));
+          const bigLen = buffer.readBigUInt64BE(2);
+          if (bigLen > BigInt(MAX_WS_PAYLOAD_BYTES)) {
+            try {
+              if (socket.writable) socket.write(encodeWsFrame(0x8, Buffer.from([0x03, 0xf1])));
+            } catch {}
+            socket.end();
+            return;
+          }
+          payloadLen = Number(bigLen);
           offset = 10;
+        }
+
+        if (payloadLen > MAX_WS_PAYLOAD_BYTES) {
+          try {
+            if (socket.writable) socket.write(encodeWsFrame(0x8, Buffer.from([0x03, 0xf1])));
+          } catch {}
+          socket.end();
+          return;
         }
 
         const maskSize = masked ? 4 : 0;
@@ -271,10 +336,13 @@ class InputBridge {
         buffer = buffer.subarray(totalLen);
 
         if (opcode === 0x8) {
+          try { if (socket.writable) socket.write(encodeWsFrame(0x8, Buffer.alloc(0))); } catch {}
           socket.end();
           return;
         } else if (opcode === 0x9) {
-          socket.write(encodeWsFrame(0xA, payload));
+          if (!socket.destroyed && socket.writable) {
+            socket.write(encodeWsFrame(0xA, payload.subarray(0, 125)));
+          }
         } else if (opcode === 0x1) {
           if (!isSpecial && screenId !== 'wall' && screenId !== 'mirror' && this.lockManager && !this.lockManager.isOwner(screenId, sessionId)) {
             socket.end();
@@ -286,17 +354,35 @@ class InputBridge {
           } catch {}
         }
       }
+    };
+
+    if (buffer.length > 0) processBuffer();
+
+    socket.on('data', (chunk) => {
+      if (!isSpecial && screenId !== 'wall' && screenId !== 'mirror' && this.lockManager && sessionId) {
+        const now = Date.now();
+        if (now - lastHeartbeatAt >= HEARTBEAT_THROTTLE_MS) {
+          lastHeartbeatAt = now;
+          this.lockManager.heartbeat(screenId, sessionId);
+        }
+      }
+      buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+      processBuffer();
     });
 
     const cleanup = () => {
       if (!this.clients.has(socket)) return;
       this.clients.delete(socket);
-      if (!isSpecial && screenId !== 'wall' && this.lockManager && sessionId) {
-        setTimeout(() => {
-          if (!this.hasActiveSession(screenId, sessionId)) {
+      // Release any mouse button that may have been held when the client disconnected mid-drag
+      this.sendToAgent({ t: 'reset' });
+      if (!isSpecial && screenId !== 'wall' && screenId !== 'mirror' && this.lockManager && sessionId) {
+        const timer = setTimeout(() => {
+          this.releaseTimers.delete(timer);
+          if (!this.stopping && !this.hasActiveSession(screenId, sessionId)) {
             this.lockManager.releaseBySession(sessionId, screenId);
           }
         }, 2000);
+        this.releaseTimers.add(timer);
       }
     };
     socket.on('close', cleanup);
@@ -305,6 +391,10 @@ class InputBridge {
 
   stop() {
     this.stopping = true;
+    clearTimeout(this.restartTimer);
+    this.restartTimer = null;
+    for (const t of this.releaseTimers) clearTimeout(t);
+    this.releaseTimers.clear();
     for (const s of this.clients.keys()) {
       try { s.destroy(); } catch {}
     }

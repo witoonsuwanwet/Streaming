@@ -12,10 +12,12 @@ import (
 )
 
 var (
-	user32                         = syscall.NewLazyDLL("user32.dll")
-	procSendInput                  = user32.NewProc("SendInput")
-	procGetSystemMetrics           = user32.NewProc("GetSystemMetrics")
-	procSetProcessDpiAwarenessCtx  = user32.NewProc("SetProcessDpiAwarenessContext")
+	user32                        = syscall.NewLazyDLL("user32.dll")
+	procSendInput                 = user32.NewProc("SendInput")
+	procGetSystemMetrics          = user32.NewProc("GetSystemMetrics")
+	procSetProcessDpiAwarenessCtx = user32.NewProc("SetProcessDpiAwarenessContext")
+	procMapVirtualKeyW            = user32.NewProc("MapVirtualKeyW")
+	procVkKeyScanW                = user32.NewProc("VkKeyScanW")
 )
 
 const (
@@ -76,11 +78,12 @@ type inputKeybd struct {
 
 type Command struct {
 	T     string `json:"t"`
-	X     int    `json:"x"`
-	Y     int    `json:"y"`
+	X     *int   `json:"x"`
+	Y     *int   `json:"y"`
 	Btn   int    `json:"btn"`
 	Dy    int    `json:"dy"`
 	Key   string `json:"key"`
+	Code  string `json:"code"`
 	Text  string `json:"text"`
 	Ctrl  bool   `json:"ctrl"`
 	Alt   bool   `json:"alt"`
@@ -97,9 +100,11 @@ func sendMouseInput(mi mouseInput) {
 	procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
 }
 
-func sendKeyInput(ki keybdInput) {
-	in := inputKeybd{typ: INPUT_KEYBOARD, ki: ki}
-	procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
+func sendKeyInputs(ins []inputKeybd) {
+	if len(ins) == 0 {
+		return
+	}
+	procSendInput.Call(uintptr(len(ins)), uintptr(unsafe.Pointer(&ins[0])), unsafe.Sizeof(ins[0]))
 }
 
 func toVirtualCoords(x, y int) (int32, int32) {
@@ -115,6 +120,16 @@ func toVirtualCoords(x, y int) (int32, int32) {
 	}
 	nx := int32(math.Round(float64(int32(x)-vx) * 65535.0 / float64(vw-1)))
 	ny := int32(math.Round(float64(int32(y)-vy) * 65535.0 / float64(vh-1)))
+	if nx < 0 {
+		nx = 0
+	} else if nx > 65535 {
+		nx = 65535
+	}
+	if ny < 0 {
+		ny = 0
+	} else if ny > 65535 {
+		ny = 65535
+	}
 	return nx, ny
 }
 
@@ -138,40 +153,89 @@ func mouseBtnFlags(btn int) (uint32, uint32) {
 	}
 }
 
+func mapScanCode(vk uint16) uint16 {
+	r, _, _ := procMapVirtualKeyW.Call(uintptr(vk), 0)
+	return uint16(r & 0xFFFF)
+}
+
+func makeKeyEvent(vk uint16, ext bool, keyUp bool) inputKeybd {
+	var flags uint32
+	if ext {
+		flags |= KEYEVENTF_EXTENDEDKEY
+	}
+	if keyUp {
+		flags |= KEYEVENTF_KEYUP
+	}
+	return inputKeybd{
+		typ: INPUT_KEYBOARD,
+		ki: keybdInput{
+			wVk:     vk,
+			wScan:   mapScanCode(vk),
+			dwFlags: flags,
+		},
+	}
+}
+
 func sendUnicodeText(s string) {
 	units := utf16.Encode([]rune(s))
-	for _, u := range units {
+	ins := make([]inputKeybd, 0, len(units)*2)
+	for i := 0; i < len(units); i++ {
+		u := units[i]
 		if u == '\n' {
-			tapVK(0x0D, false)
+			ins = append(ins, makeKeyEvent(0x0D, false, false), makeKeyEvent(0x0D, false, true))
 			continue
 		}
 		if u == '\r' {
 			continue
 		}
-		sendKeyInput(keybdInput{wScan: u, dwFlags: KEYEVENTF_UNICODE})
-		sendKeyInput(keybdInput{wScan: u, dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP})
+		// Batch UTF-16 surrogate pairs (emojis) so apps receive them atomically
+		if u >= 0xD800 && u <= 0xDBFF && i+1 < len(units) && units[i+1] >= 0xDC00 && units[i+1] <= 0xDFFF {
+			u2 := units[i+1]
+			ins = append(ins,
+				inputKeybd{typ: INPUT_KEYBOARD, ki: keybdInput{wScan: u, dwFlags: KEYEVENTF_UNICODE}},
+				inputKeybd{typ: INPUT_KEYBOARD, ki: keybdInput{wScan: u2, dwFlags: KEYEVENTF_UNICODE}},
+				inputKeybd{typ: INPUT_KEYBOARD, ki: keybdInput{wScan: u, dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP}},
+				inputKeybd{typ: INPUT_KEYBOARD, ki: keybdInput{wScan: u2, dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP}},
+			)
+			i++
+			continue
+		}
+		ins = append(ins,
+			inputKeybd{typ: INPUT_KEYBOARD, ki: keybdInput{wScan: u, dwFlags: KEYEVENTF_UNICODE}},
+			inputKeybd{typ: INPUT_KEYBOARD, ki: keybdInput{wScan: u, dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP}},
+		)
 	}
+	sendKeyInputs(ins)
 }
 
-func keyDownVK(vk uint16, ext bool) {
-	var flags uint32
-	if ext {
-		flags |= KEYEVENTF_EXTENDEDKEY
-	}
-	sendKeyInput(keybdInput{wVk: vk, dwFlags: flags})
+var oemKeys = map[string]uint16{
+	"-": 0xBD, "_": 0xBD,
+	"=": 0xBB, "+": 0xBB,
+	"[": 0xDB, "{": 0xDB,
+	"]": 0xDD, "}": 0xDD,
+	"\\": 0xDC, "|": 0xDC,
+	";": 0xBA, ":": 0xBA,
+	"'": 0xDE, "\"": 0xDE,
+	",": 0xBC, "<": 0xBC,
+	".": 0xBE, ">": 0xBE,
+	"/": 0xBF, "?": 0xBF,
+	"`": 0xC0, "~": 0xC0,
 }
 
-func keyUpVK(vk uint16, ext bool) {
-	flags := uint32(KEYEVENTF_KEYUP)
-	if ext {
-		flags |= KEYEVENTF_EXTENDEDKEY
+func vkFromCode(code string) uint16 {
+	if len(code) == 4 && strings.HasPrefix(code, "Key") {
+		c := code[3]
+		if c >= 'A' && c <= 'Z' {
+			return uint16(c)
+		}
 	}
-	sendKeyInput(keybdInput{wVk: vk, dwFlags: flags})
-}
-
-func tapVK(vk uint16, ext bool) {
-	keyDownVK(vk, ext)
-	keyUpVK(vk, ext)
+	if len(code) == 6 && strings.HasPrefix(code, "Digit") {
+		c := code[5]
+		if c >= '0' && c <= '9' {
+			return uint16(c)
+		}
+	}
+	return 0
 }
 
 var specialKeys = map[string]struct {
@@ -210,51 +274,76 @@ var specialKeys = map[string]struct {
 }
 
 func handleKey(cmd Command) {
-	// If Ctrl or Alt modifier is held, send via Virtual Key so shortcuts (Ctrl+C/V/A/Z, Alt+F4) work cleanly
+	const (
+		vkLControl = 0xA2
+		vkLMenu    = 0xA4
+		vkLShift   = 0xA0
+	)
+	// If Ctrl or Alt modifier is held, send entire chord atomically in ONE SendInput call so modifiers never stick!
 	if cmd.Ctrl || cmd.Alt {
 		var vk uint16
 		var ext bool
 		if sp, ok := specialKeys[cmd.Key]; ok {
 			vk, ext = sp.vk, sp.ext
+		} else if ov, ok := oemKeys[cmd.Key]; ok {
+			vk = ov
 		} else if len(cmd.Key) == 1 {
 			c := strings.ToUpper(cmd.Key)[0]
 			if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
 				vk = uint16(c)
 			}
 		}
+		// Fallback for Thai / non-Latin IME layouts via physical KeyboardEvent.code or VkKeyScanW
+		if vk == 0 && cmd.Code != "" {
+			vk = vkFromCode(cmd.Code)
+		}
+		if vk == 0 {
+			runes := []rune(cmd.Key)
+			if len(runes) == 1 {
+				r, _, _ := procVkKeyScanW.Call(uintptr(uint16(runes[0])))
+				v := int16(r)
+				if v != -1 {
+					vk = uint16(v & 0xFF)
+				}
+			}
+		}
 		if vk == 0 {
 			return
 		}
+		ins := make([]inputKeybd, 0, 8)
 		if cmd.Ctrl {
-			keyDownVK(0x11, false)
+			ins = append(ins, makeKeyEvent(vkLControl, false, false))
 		}
 		if cmd.Alt {
-			keyDownVK(0x12, false)
+			ins = append(ins, makeKeyEvent(vkLMenu, false, false))
 		}
 		if cmd.Shift {
-			keyDownVK(0x10, false)
+			ins = append(ins, makeKeyEvent(vkLShift, false, false))
 		}
-		tapVK(vk, ext)
+		ins = append(ins, makeKeyEvent(vk, ext, false), makeKeyEvent(vk, ext, true))
 		if cmd.Shift {
-			keyUpVK(0x10, false)
+			ins = append(ins, makeKeyEvent(vkLShift, false, true))
 		}
 		if cmd.Alt {
-			keyUpVK(0x12, false)
+			ins = append(ins, makeKeyEvent(vkLMenu, false, true))
 		}
 		if cmd.Ctrl {
-			keyUpVK(0x11, false)
+			ins = append(ins, makeKeyEvent(vkLControl, false, true))
 		}
+		sendKeyInputs(ins)
 		return
 	}
 
 	if sp, ok := specialKeys[cmd.Key]; ok {
+		ins := make([]inputKeybd, 0, 4)
 		if cmd.Shift {
-			keyDownVK(0x10, false)
+			ins = append(ins, makeKeyEvent(vkLShift, false, false))
 		}
-		tapVK(sp.vk, sp.ext)
+		ins = append(ins, makeKeyEvent(sp.vk, sp.ext, false), makeKeyEvent(sp.vk, sp.ext, true))
 		if cmd.Shift {
-			keyUpVK(0x10, false)
+			ins = append(ins, makeKeyEvent(vkLShift, false, true))
 		}
+		sendKeyInputs(ins)
 		return
 	}
 
@@ -269,6 +358,18 @@ func main() {
 	dpiCtx := ^uintptr(3) // (IntPtr)(-4)
 	procSetProcessDpiAwarenessCtx.Call(dpiCtx)
 
+	var heldBtns uint8 // bit0=left, bit1=middle, bit2=right
+	releaseAllHeld := func() {
+		for b := 0; b <= 2; b++ {
+			if (heldBtns & (1 << uint(b))) != 0 {
+				_, upFlag := mouseBtnFlags(b)
+				sendMouseInput(mouseInput{dwFlags: upFlag})
+				heldBtns &^= (1 << uint(b))
+			}
+		}
+	}
+	defer releaseAllHeld()
+
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 
@@ -281,27 +382,37 @@ func main() {
 		if err := json.Unmarshal(line, &cmd); err != nil {
 			continue
 		}
+		xVal, yVal := 0, 0
+		hasPos := cmd.X != nil && cmd.Y != nil
+		if hasPos {
+			xVal, yVal = *cmd.X, *cmd.Y
+		}
+		btnBit := uint8(1 << uint(cmd.Btn&3))
 		switch cmd.T {
+		case "reset":
+			releaseAllHeld()
 		case "move":
-			moveTo(cmd.X, cmd.Y)
+			moveTo(xVal, yVal)
 		case "down":
-			nx, ny := toVirtualCoords(cmd.X, cmd.Y)
+			nx, ny := toVirtualCoords(xVal, yVal)
 			downFlag, _ := mouseBtnFlags(cmd.Btn)
+			heldBtns |= btnBit
 			sendMouseInput(mouseInput{
 				dx:      nx,
 				dy:      ny,
 				dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | downFlag,
 			})
 		case "up":
-			nx, ny := toVirtualCoords(cmd.X, cmd.Y)
+			nx, ny := toVirtualCoords(xVal, yVal)
 			_, upFlag := mouseBtnFlags(cmd.Btn)
+			heldBtns &^= btnBit
 			sendMouseInput(mouseInput{
 				dx:      nx,
 				dy:      ny,
 				dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | upFlag,
 			})
 		case "click":
-			nx, ny := toVirtualCoords(cmd.X, cmd.Y)
+			nx, ny := toVirtualCoords(xVal, yVal)
 			downFlag, upFlag := mouseBtnFlags(cmd.Btn)
 			sendMouseInput(mouseInput{
 				dx:      nx,
@@ -310,7 +421,7 @@ func main() {
 			})
 			sendMouseInput(mouseInput{dwFlags: upFlag})
 		case "dblclick":
-			nx, ny := toVirtualCoords(cmd.X, cmd.Y)
+			nx, ny := toVirtualCoords(xVal, yVal)
 			for i := 0; i < 2; i++ {
 				sendMouseInput(mouseInput{
 					dx:      nx,
@@ -320,8 +431,8 @@ func main() {
 				sendMouseInput(mouseInput{dwFlags: MOUSEEVENTF_LEFTUP})
 			}
 		case "wheel":
-			if cmd.X != 0 || cmd.Y != 0 {
-				moveTo(cmd.X, cmd.Y)
+			if hasPos {
+				moveTo(xVal, yVal)
 			}
 			sendMouseInput(mouseInput{
 				mouseData: uint32(int32(cmd.Dy)),

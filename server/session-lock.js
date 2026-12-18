@@ -20,24 +20,29 @@ class SessionLockManager {
     }
   }
 
-  getLock(screenId) {
-    this.purgeExpired();
-    const lock = this.locks.get(screenId);
-    if (!lock) return null;
+  _formatLock(lock, now = Date.now()) {
     return {
       screenId: lock.screenId,
       sessionId: lock.sessionId,
       clientIp: lock.clientIp,
       deviceLabel: lock.deviceLabel,
-      uptimeSec: Math.floor((Date.now() - lock.acquiredAt) / 1000),
+      uptimeSec: Math.floor((now - lock.acquiredAt) / 1000),
     };
+  }
+
+  getLock(screenId) {
+    this.purgeExpired();
+    const lock = this.locks.get(screenId);
+    if (!lock) return null;
+    return this._formatLock(lock);
   }
 
   getAllLocks() {
     this.purgeExpired();
+    const now = Date.now();
     const out = {};
-    for (const screenId of this.locks.keys()) {
-      out[screenId] = this.getLock(screenId);
+    for (const [screenId, lock] of this.locks.entries()) {
+      out[screenId] = this._formatLock(lock, now);
     }
     return out;
   }
@@ -117,10 +122,15 @@ class SessionLockManager {
     return this.locks.delete(screenId);
   }
 
+  cleanupScreen(screenId) {
+    this.forceUnlocked.delete(screenId);
+    this.locks.delete(screenId);
+  }
+
   isOwner(screenId, sessionId) {
     this.purgeExpired();
     const existing = this.locks.get(screenId);
-    if (!existing) return true; // unlocked screen allowed
+    if (!existing) return false;
     return Boolean(sessionId && existing.sessionId === sessionId);
   }
 }

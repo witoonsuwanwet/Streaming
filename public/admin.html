@@ -85,6 +85,7 @@
           <div class="metric-strip" id="display-summary">ตรวจพบ 1 จอภาพ</div>
         </div>
         <div class="toolbar-right">
+          <button id="btn-event-mode" class="btn sm ghost" title="เปิดโหมดงานอีเวนต์คนเยอะ: คงความชัด 1080p30 + VBR ประหยัดเน็ตมาก ลดอาการกระตุกและหน่วง">โหมดอีเวนต์ (1080p ประหยัดเน็ต)</button>
           <button id="btn-mode-extend" class="btn sm ghost">โหมด Extend + Duplicate</button>
           <button id="btn-mode-dup" class="btn sm ghost">โหมด Duplicate ล้วน (0 จอเสมือน)</button>
         </div>
@@ -137,7 +138,7 @@
               <div class="standby-preview-clock mono" id="standby-preview-clock">09:30 · วันพฤหัสบดี</div>
             </div>
             <div class="btn-row" style="margin-top:10px;">
-              <input type="file" id="inp-standby-logo-file" accept="image/png,image/jpeg,image/webp,image/svg+xml" class="hidden">
+              <input type="file" id="inp-standby-logo-file" accept="image/png,image/jpeg,image/webp" class="hidden">
               <button type="button" class="btn sm ghost" id="btn-standby-upload-logo">อัปโหลดโลโก้ใหม่...</button>
               <button type="button" class="btn sm ghost" id="btn-standby-reset-logo">ใช้โลโก้ RTCAS เดิม</button>
             </div>
@@ -255,6 +256,7 @@
             <div class="inline-picker-row">
               <select class="input" id="dup-win"></select>
               <button type="button" class="btn sm ghost" id="btn-dup-win-refresh" title="รีเฟรชรายการหน้าต่างโปรแกรมที่เปิดอยู่">รีเฟรช</button>
+              <button type="button" class="btn sm ghost" id="btn-dup-win-return" title="ดึงหน้าต่างที่เลือกกลับมายังจอหลัก">ดึงกลับจอหลัก</button>
             </div>
           </div>
           <div class="field-row">
@@ -438,13 +440,14 @@
             <div class="setting-row">
               <div>
                 <div class="setting-label">โหมดเครือข่าย</div>
-                <div class="setting-hint">เลือก Hotspot มือถือหากต้องการลด Bitrate เพื่อคุมความหน่วงให้นิ่ง</div>
+                <div class="setting-hint">เลือก "งานอีเวนต์คนเยอะ" เพื่อคงความคมชัด 1080p แต่ลดการใช้เน็ตลง 60-75% และลดความหน่วงในที่สัญญาณแออัด</div>
               </div>
               <select id="sel-net-mode" class="input select-sm">
                 <option value="auto">อัตโนมัติ</option>
-                <option value="ethernet">สาย LAN (Gigabit)</option>
+                <option value="event">งานอีเวนต์คนเยอะ (1080p คมชัด · ประหยัดเน็ตมาก)</option>
+                <option value="hotspot">Hotspot / SoftAP (1080p30 เสถียร)</option>
                 <option value="wifi">Wi-Fi 5GHz</option>
-                <option value="hotspot">Hotspot มือถือ</option>
+                <option value="ethernet">สาย LAN (Gigabit)</option>
               </select>
             </div>
 
@@ -459,22 +462,23 @@
             <div class="setting-row">
               <div>
                 <div class="setting-label">โปรไฟล์ H.264</div>
-                <div class="setting-hint">Constrained Baseline รองรับชิปถอดรหัสของ Smart TV ได้กว้างที่สุด</div>
+                <div class="setting-hint">High Profile คมชัดกว่าเดิม 25-35% ที่บิตเรตเท่าเดิม (แนะนำสำหรับ Android TV / Google TV / มือถือ / คอม)</div>
               </div>
               <select id="sel-profile" class="input select-sm">
-                <option value="baseline">Constrained Baseline</option>
-                <option value="main">Main Profile</option>
+                <option value="high">High Profile (คมชัดสุด · ประหยัดเน็ต)</option>
+                <option value="main">Main Profile (สมดุล)</option>
+                <option value="baseline">Constrained Baseline (ทีวีรุ่นเก่ามาก)</option>
               </select>
             </div>
 
             <div class="setting-row col-row">
               <div class="setting-label">ตั้งค่าด่วนให้ทุกจอ (Manual Override)</div>
               <div class="btn-row">
-                <button class="btn ghost preset-btn" data-w="1280" data-h="720" data-fps="60" data-br="3500">720p60 · 3.5M</button>
-                <button class="btn ghost preset-btn" data-w="1920" data-h="1080" data-fps="60" data-br="5000">1080p60 · 5M</button>
-                <button class="btn ghost preset-btn" data-w="2560" data-h="1440" data-fps="60" data-br="12000">2K60 · 12M</button>
-                <button class="btn ghost preset-btn" data-w="3840" data-h="2160" data-fps="30" data-br="18000">4K30 · 18M</button>
-                <button class="btn ghost preset-btn" data-w="3840" data-h="2160" data-fps="60" data-br="24000">4K60 · 24M</button>
+                <button class="btn ghost preset-btn" data-w="1920" data-h="1080" data-fps="30" data-br="1800">1080p30 · 1.8M (Event)</button>
+                <button class="btn ghost preset-btn" data-w="1280" data-h="720" data-fps="30" data-br="1500">720p30 · 1.5M (ประหยัดสุด)</button>
+                <button class="btn ghost preset-btn" data-w="1920" data-h="1080" data-fps="60" data-br="4500">1080p60 · 4.5M</button>
+                <button class="btn ghost preset-btn" data-w="2560" data-h="1440" data-fps="60" data-br="10000">2K60 · 10M</button>
+                <button class="btn ghost preset-btn" data-w="3840" data-h="2160" data-fps="30" data-br="16000">4K30 · 16M</button>
               </div>
             </div>
           </div>

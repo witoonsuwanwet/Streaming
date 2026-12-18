@@ -50,6 +50,22 @@ public class WinEnumHelper {
         public int Bottom;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WINDOWPLACEMENT {
+        public int length;
+        public int flags;
+        public int showCmd;
+        public POINT ptMinPosition;
+        public POINT ptMaxPosition;
+        public RECT rcNormalPosition;
+    }
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     public struct MONITORINFO {
         public int cbSize;
@@ -69,6 +85,7 @@ public class WinEnumHelper {
     [DllImport("user32.dll")] public static extern bool GetWindowBand(IntPtr hWnd, out uint pdwBand);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] public static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
@@ -251,10 +268,20 @@ public class WinEnumHelper {
         if (isUwpFrame && realPid == pid) return;
 
         RECT rc = new RECT();
-        bool hasDwmRect = (DwmGetWindowAttribute(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, out rc, Marshal.SizeOf(typeof(RECT))) == 0)
-            && (rc.Right - rc.Left) >= 80 && (rc.Bottom - rc.Top) >= 60;
-        if (!hasDwmRect) {
-            if (!GetWindowRect(hWnd, out rc)) return;
+        if (minimized) {
+            WINDOWPLACEMENT wp = new WINDOWPLACEMENT();
+            wp.length = Marshal.SizeOf(typeof(WINDOWPLACEMENT));
+            if (GetWindowPlacement(hWnd, ref wp)) {
+                rc = wp.rcNormalPosition;
+            } else if (!GetWindowRect(hWnd, out rc)) {
+                return;
+            }
+        } else {
+            bool hasDwmRect = (DwmGetWindowAttribute(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, out rc, Marshal.SizeOf(typeof(RECT))) == 0)
+                && (rc.Right - rc.Left) >= 80 && (rc.Bottom - rc.Top) >= 60;
+            if (!hasDwmRect) {
+                if (!GetWindowRect(hWnd, out rc)) return;
+            }
         }
         int w = rc.Right - rc.Left;
         int h = rc.Bottom - rc.Top;
@@ -328,7 +355,8 @@ public class WinEnumHelper {
         }, IntPtr.Zero);
 
         // 2. Immersive Z-order band windows (e.g. band=8 fullscreen Windows 11 Media Player / Movies & TV!)
-        //    Windows 11 EnumWindows() silently hides band>1 windows, while FindWindowExW enumerates all bands.
+        //    Windows 11 EnumWindows() silently hides band>1 windows, while FindWindowExW enumerates top-level desktop children across all bands
+        //    WITHOUT recursively walking thousands of nested child controls via EnumChildWindows(GetDesktopWindow()).
         IntPtr cur = IntPtr.Zero;
         int guard = 0;
         while ((cur = FindWindowExW(IntPtr.Zero, cur, "ApplicationFrameWindow", null)) != IntPtr.Zero && guard++ < 64) {
@@ -339,18 +367,6 @@ public class WinEnumHelper {
         while ((cur = FindWindowExW(IntPtr.Zero, cur, "Windows.UI.Core.CoreWindow", null)) != IntPtr.Zero && guard++ < 64) {
             InspectTopWindow(cur, seen, results, detachedCores);
         }
-
-        // 3. Catch any other non-UWP class promoted above ZBID_DESKTOP via desktop child roots
-        IntPtr desk = GetDesktopWindow();
-        if (desk != IntPtr.Zero) {
-            EnumChildWindows(desk, (ch, lParam) => {
-                IntPtr root = GetAncestor(ch, GA_ROOT);
-                if (root != IntPtr.Zero && !seen.Contains(root.ToInt64())) {
-                    InspectTopWindow(root, seen, results, detachedCores);
-                }
-                return true;
-            }, IntPtr.Zero);
-        }
         return results;
     }
 }
@@ -360,11 +376,11 @@ $procNames = @{}
 Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $procNames[[int]$_.Id] = $_.ProcessName }
 
 $raw = [WinEnumHelper]::ListAll()
-$out = @()
+$out = New-Object System.Collections.Generic.List[object]
 foreach ($w in $raw) {
     $pidVal = [int]$w["pid"]
     $pname = if ($procNames.ContainsKey($pidVal)) { $procNames[$pidVal] } else { "" }
-    $out += [PSCustomObject]@{
+    $out.Add([PSCustomObject]@{
         hwnd = $w["hwnd"]
         hwndDec = $w["hwndDec"]
         title = $w["title"]
@@ -378,7 +394,7 @@ foreach ($w in $raw) {
         minimized = $w["minimized"]
         fullscreen = $w["fullscreen"]
         band = $w["band"]
-    }
+    })
 }
 if ($out.Count -eq 0) {
     Write-Output "[]"
@@ -390,12 +406,14 @@ if ($out.Count -eq 0) {
 function normalizeHwnd(hwnd) {
   if (!hwnd) return '';
   const s = String(hwnd).trim();
-  if (/^0x[0-9a-f]+$/i.test(s)) {
-    return '0x' + parseInt(s, 16).toString(16).toUpperCase();
-  }
-  if (/^\d+$/.test(s)) {
-    return '0x' + Number(s).toString(16).toUpperCase();
-  }
+  try {
+    if (/^0x[0-9a-f]+$/i.test(s)) {
+      return '0x' + BigInt(s).toString(16).toUpperCase();
+    }
+    if (/^\d+$/.test(s)) {
+      return '0x' + BigInt(s).toString(16).toUpperCase();
+    }
+  } catch {}
   return s.toUpperCase();
 }
 
@@ -457,16 +475,23 @@ function formatWindowLabel(w) {
 
 /**
  * Enumerates visible top-level Windows application windows with true physical pixel bounds.
+ * Returns { ok, windows, error } so callers can distinguish transient timeouts from an empty window list.
  */
-function listWindows(displays = []) {
+function listWindowsSafe(displays = []) {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', PS_ENUM_WINDOWS_SCRIPT],
       { timeout: 6000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout) => {
-        if (err || !stdout || !stdout.trim()) {
-          return resolve([]);
+        if (err) {
+          if (err.killed && child && child.pid && process.platform === 'win32') {
+            execFile('taskkill', ['/T', '/F', '/PID', String(child.pid)], { timeout: 2000, windowsHide: true }, () => {});
+          }
+          return resolve({ ok: false, windows: [], error: err.message });
+        }
+        if (!stdout || !stdout.trim()) {
+          return resolve({ ok: false, windows: [], error: 'empty output' });
         }
         try {
           const parsed = JSON.parse(stdout.trim());
@@ -497,8 +522,6 @@ function listWindows(displays = []) {
             const pid = Number(item.pid) || 0;
             const fullscreen = Boolean(item.fullscreen);
             if (cls === 'Windows.UI.Core.CoreWindow') {
-              // Skip duplicate top-level CoreWindow when its ApplicationFrameWindow is already present,
-              // and skip Windows shell / non-fullscreen background CoreWindows.
               if (uwpFramePids.has(pid) || pnameLow === 'explorer' || (!fullscreen && Number(item.width) < 320)) {
                 continue;
               }
@@ -538,15 +561,19 @@ function listWindows(displays = []) {
             filtered.push(entry);
           }
 
-          // Keep active (non-minimized) windows first while preserving Windows Z-order within each group
           filtered.sort((a, b) => Number(a.minimized) - Number(b.minimized));
-          resolve(filtered);
-        } catch {
-          resolve([]);
+          resolve({ ok: true, windows: filtered, error: null });
+        } catch (e) {
+          resolve({ ok: false, windows: [], error: e.message });
         }
       }
     );
   });
+}
+
+async function listWindows(displays = []) {
+  const res = await listWindowsSafe(displays);
+  return res.windows;
 }
 
 /**
@@ -615,14 +642,18 @@ function matchWindowTarget(windows, target) {
     if (exact) return exact;
 
     const lowerTitle = targetTitle.toLowerCase();
-    const partial = windows.find(
-      (w) =>
-        (!targetProc || w.processName.toLowerCase() === targetProc) &&
-        (w.title.toLowerCase().includes(lowerTitle) || lowerTitle.includes(w.title.toLowerCase()))
-    );
-    if (partial) return partial;
+    if (lowerTitle.length >= 4) {
+      const partial = windows.find((w) => {
+        const wt = String(w.title || '').toLowerCase();
+        if (wt.length < 4) return false;
+        return (!targetProc || w.processName.toLowerCase() === targetProc) &&
+          (wt.includes(lowerTitle) || lowerTitle.includes(wt));
+      });
+      if (partial) return partial;
+    }
   }
-  if (targetProc) {
+  // Only fall back to arbitrary window of same process if no specific title was configured
+  if (!targetTitle && targetProc) {
     const byProc = windows.find((w) => w.processName.toLowerCase() === targetProc && !w.minimized);
     if (byProc) return byProc;
   }
@@ -791,20 +822,18 @@ public class WinMoveHelper {
         uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out tmp) : 0;
         uint targetTid = GetWindowThreadProcessId(h, out tmp);
 
-        keybd_event(0x12, 0, 0x0001, UIntPtr.Zero);
-        keybd_event(0x12, 0, 0x0001 | 0x0002, UIntPtr.Zero);
         AllowSetForegroundWindow(-1);
 
-        if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, true);
-        if (targetTid != 0 && targetTid != curTid) AttachThreadInput(curTid, targetTid, true);
+        bool attachedFg = fgTid != 0 && fgTid != curTid && AttachThreadInput(curTid, fgTid, true);
+        bool attachedTarget = targetTid != 0 && targetTid != curTid && targetTid != fgTid && AttachThreadInput(curTid, targetTid, true);
         try {
             BringWindowToTop(h);
             ShowWindow(h, SW_SHOW);
             SetForegroundWindow(h);
             SwitchToThisWindow(h, true);
         } finally {
-            if (targetTid != 0 && targetTid != curTid) AttachThreadInput(curTid, targetTid, false);
-            if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, false);
+            if (attachedTarget) AttachThreadInput(curTid, targetTid, false);
+            if (attachedFg) AttachThreadInput(curTid, fgTid, false);
         }
     }
 
@@ -883,8 +912,8 @@ public class WinMoveHelper {
                     SetWindowPos(h, IntPtr.Zero, tx, ty, tw, th, fixFlags);
                 }
             }
-            // Already on the target monitor: just raise it to top without resizing or distorting it
-            uint raiseFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | (isFullscreenBand ? SWP_NOZORDER : 0u);
+            // Already on the target monitor: just raise it to top without stealing focus on non-primary displays
+            uint raiseFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | (isPrimaryTarget ? 0u : SWP_NOACTIVATE) | (isFullscreenBand ? SWP_NOZORDER : 0u);
             SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, raiseFlags);
             return "OK";
         }
@@ -981,7 +1010,7 @@ public class WinMoveHelper {
         }
 
         if (!isFullscreenBand) {
-            SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | (isPrimaryTarget ? 0u : SWP_NOACTIVATE));
         }
         return "OK";
     }
@@ -994,7 +1023,8 @@ public class WinMoveHelper {
       ['-NoProfile', '-NonInteractive', '-Command', ps],
       { timeout: 8000, windowsHide: true },
       (err, stdout) => {
-        const out = (stdout || '').trim();
+        const lines = (stdout || '').trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        const out = lines.length > 0 ? lines[lines.length - 1] : '';
         resolve({
           ok: !err && out === 'OK',
           missing: out === 'MISSING',
@@ -1008,6 +1038,7 @@ public class WinMoveHelper {
 module.exports = {
   normalizeHwnd,
   listWindows,
+  listWindowsSafe,
   restoreWindow,
   moveWindowToDisplay,
   matchWindowTarget,

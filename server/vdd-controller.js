@@ -25,13 +25,15 @@ class VddController {
   }
 
   _killProcessTree(pid) {
-    if (!pid || !Number.isInteger(pid) || pid <= 0) return;
-    execFile(
-      'taskkill',
-      ['/T', '/F', '/PID', String(pid)],
-      { timeout: 3000, windowsHide: true },
-      () => {}
-    );
+    return new Promise((resolve) => {
+      if (!pid || !Number.isInteger(pid) || pid <= 0) return resolve();
+      execFile(
+        'taskkill',
+        ['/T', '/F', '/PID', String(pid)],
+        { timeout: 3000, windowsHide: true },
+        () => resolve()
+      );
+    });
   }
 
   _cleanupOrphanedVddPnpUtil(instanceId = null) {
@@ -66,32 +68,50 @@ class VddController {
       return cached.pending;
     }
 
+    if (this.thumbCache.size > 32) {
+      for (const [k, v] of this.thumbCache.entries()) {
+        if (!v.pending && now - v.ts > 30000) this.thumbCache.delete(k);
+      }
+    }
+
     const outPath = path.join(this.thumbDir, `thumb_${key}.jpg`);
-    const pending = this._runHelper(
-      [
-        'thumb',
-        String(displayInfo.x || 0),
-        String(displayInfo.y || 0),
-        String(displayInfo.width || 1920),
-        String(displayInfo.height || 1080),
-        '480',
-        '270',
-        outPath,
-      ],
-      3000
-    ).then((res) => {
-      if (res && res.ok && fs.existsSync(outPath)) {
-        const buf = fs.readFileSync(outPath);
-        this.thumbCache.set(key, { buf, ts: Date.now(), pending: null });
-        return buf;
+    const pending = (async () => {
+      try {
+        const res = await this._runHelper(
+          [
+            'thumb',
+            String(displayInfo.x || 0),
+            String(displayInfo.y || 0),
+            String(displayInfo.width || 1920),
+            String(displayInfo.height || 1080),
+            '480',
+            '270',
+            outPath,
+          ],
+          3000
+        );
+        if (res && res.ok) {
+          try {
+            const buf = await fs.promises.readFile(outPath);
+            this.thumbCache.set(key, { buf, ts: Date.now(), pending: null });
+            return buf;
+          } catch {}
+        }
+        if (cached && cached.buf) {
+          this.thumbCache.set(key, { buf: cached.buf, ts: cached.ts, pending: null });
+          return cached.buf;
+        }
+        this.thumbCache.delete(key);
+        return null;
+      } catch {
+        if (cached && cached.buf) {
+          this.thumbCache.set(key, { buf: cached.buf, ts: cached.ts, pending: null });
+          return cached.buf;
+        }
+        this.thumbCache.delete(key);
+        return null;
       }
-      if (cached && cached.buf) {
-        this.thumbCache.set(key, { buf: cached.buf, ts: cached.ts, pending: null });
-        return cached.buf;
-      }
-      this.thumbCache.delete(key);
-      return null;
-    });
+    })();
 
     this.thumbCache.set(key, { buf: cached ? cached.buf : null, ts: cached ? cached.ts : 0, pending });
     return pending;
@@ -118,15 +138,23 @@ class VddController {
     }
 
     const outPath = path.join(this.thumbDir, `win_${key}.jpg`);
-    const pending = this._runHelper(['win-thumb', key, '320', '180', outPath], 4000).then((res) => {
-      if (res && res.ok && fs.existsSync(outPath)) {
-        const buf = fs.readFileSync(outPath);
-        this.winThumbCache.set(key, { buf, ts: Date.now(), pending: null });
-        return buf;
+    const pending = (async () => {
+      try {
+        const res = await this._runHelper(['win-thumb', key, '320', '180', outPath], 4000);
+        if (res && res.ok) {
+          try {
+            const buf = await fs.promises.readFile(outPath);
+            this.winThumbCache.set(key, { buf, ts: Date.now(), pending: null });
+            return buf;
+          } catch {}
+        }
+        this.winThumbCache.delete(key);
+        return null;
+      } catch {
+        this.winThumbCache.delete(key);
+        return null;
       }
-      this.winThumbCache.delete(key);
-      return null;
-    });
+    })();
 
     this.winThumbCache.set(key, { buf: cached ? cached.buf : null, ts: cached ? cached.ts : 0, pending });
     return pending;
@@ -137,6 +165,7 @@ class VddController {
       if (!fs.existsSync(this.helperPath)) {
         return resolve({ ok: false, error: 'vdd-helper.exe not found' });
       }
+      const MAX_OUT = 2 * 1024 * 1024;
       let settled = false;
       let timedOut = false;
       let stdout = '';
@@ -160,23 +189,27 @@ class VddController {
         }
         const reason = timedOut
           ? `vdd-helper timeout (${Math.round(timeoutMs / 1000)}s)`
-          : (stderr || text || (err ? err.message : '')).trim();
+          : (stderr || text || (err ? err.message : 'invalid helper output')).trim();
         resolve({
-          ok: !err && !timedOut,
-          error: (err || timedOut) ? reason : null,
+          ok: false,
+          error: reason || 'vdd-helper failed',
         });
       };
 
-      const timer = setTimeout(() => {
+      const timer = setTimeout(async () => {
         timedOut = true;
-        // Kill the entire process tree (vdd-helper + any fallback child processes) so nothing can orphan!
-        this._killProcessTree(proc.pid);
+        // Wait for process tree kill to finish before resolving so the next PnP call never collides!
         try { proc.kill('SIGKILL'); } catch {}
+        await this._killProcessTree(proc.pid);
         finish(new Error('timeout'));
       }, timeoutMs);
 
-      proc.stdout.on('data', (c) => { stdout += c.toString('utf8'); });
-      proc.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+      proc.stdout.on('data', (c) => {
+        if (stdout.length < MAX_OUT) stdout += c.toString('utf8');
+      });
+      proc.stderr.on('data', (c) => {
+        if (stderr.length < MAX_OUT) stderr += c.toString('utf8');
+      });
       proc.on('error', (err) => finish(err));
       proc.on('close', (code) => {
         finish(code === 0 ? null : new Error(`vdd-helper exited with code ${code}`));
@@ -186,8 +219,9 @@ class VddController {
 
   async _getStatusUnlocked() {
     let res = await this._runHelper(['status'], 10000);
-    if (!res || !res.deviceFound) {
-      await new Promise((r) => setTimeout(r, 1200));
+    // Only retry once on transient helper error/timeout (not when SetupAPI cleanly reports deviceFound: false)
+    if (!res || (!res.deviceFound && res.error)) {
+      await new Promise((r) => setTimeout(r, 800));
       res = await this._runHelper(['status'], 10000);
     }
     const normalized = {
@@ -207,25 +241,28 @@ class VddController {
 
   async getStatus({ force = false } = {}) {
     const now = Date.now();
-    if (!force && this.statusCache && now - this.statusCacheTs < this.statusCacheTtlMs) {
+    // Use longer TTL (10s) when VDD is absent so Duplicate-only mode never wastes CPU re-querying
+    const ttl = this.statusCache && !this.statusCache.deviceFound ? 10000 : this.statusCacheTtlMs;
+    if (!force && this.statusCache && now - this.statusCacheTs < ttl) {
       return { ...this.statusCache };
     }
     if (!force && this.statusInFlight) {
-      return this.statusInFlight;
+      return this.statusInFlight.then((s) => ({ ...s }));
     }
     const p = this._enqueuePnp(() => this._getStatusUnlocked()).finally(() => {
       if (this.statusInFlight === p) this.statusInFlight = null;
     });
     this.statusInFlight = p;
-    return p;
+    return p.then((s) => ({ ...s }));
   }
 
   async _rescueWindowsUnlocked() {
     const res = await this._runHelper(['rescue'], 6000);
     return {
-      ok: true,
-      rescued: Number(res.rescued) || 0,
-      windows: Array.isArray(res.windows) ? res.windows : [],
+      ok: Boolean(res && res.ok),
+      rescued: Number(res && res.rescued) || 0,
+      windows: Array.isArray(res && res.windows) ? res.windows : [],
+      error: (res && res.error) || null,
     };
   }
 

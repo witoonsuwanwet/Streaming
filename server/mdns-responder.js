@@ -35,11 +35,13 @@ function parseDnsName(buf, offset, depth = 0) {
   let pos = offset;
   let jumped = false;
   let endOffset = offset;
+  let terminated = false;
 
   while (pos < buf.length) {
     const len = buf[pos];
     if (len === 0) {
       if (!jumped) endOffset = pos + 1;
+      terminated = true;
       break;
     }
     if ((len & 0xc0) === 0xc0) {
@@ -50,8 +52,11 @@ function parseDnsName(buf, offset, depth = 0) {
       const sub = parseDnsName(buf, ptr, depth + 1);
       if (!sub) return null;
       if (sub.name) labels.push(sub.name);
+      terminated = true;
       break;
     }
+    // Reject reserved label bits (0x40 / 0x80)
+    if ((len & 0xc0) !== 0) return null;
     pos++;
     if (pos + len > buf.length) return null;
     labels.push(buf.subarray(pos, pos + len).toString('ascii'));
@@ -59,6 +64,7 @@ function parseDnsName(buf, offset, depth = 0) {
     if (!jumped) endOffset = pos;
   }
 
+  if (!terminated) return null;
   return { name: labels.join('.').toLowerCase(), nextOffset: endOffset };
 }
 
@@ -149,18 +155,20 @@ class MdnsResponder {
     this.active = false;
     this.error = null;
     this.joinedIfaces = new Set(); // IPv4 addresses joined to 224.0.0.251
+    this.cachedAddrs = [];
     this.port80Servers = new Map(); // ip -> { srv, listening }
+    this.port80FailedUntil = new Map(); // ip -> timestamp backoff
     this.refreshTimer = null;
+    this.retryTimer = null;
     this.running = false;
   }
 
   _getRealAddrs() {
-    const all = getLanAddresses().filter((a) => !a.isVirtual);
-    return all;
+    return getLanAddresses().filter((a) => !a.isVirtual);
   }
 
   _pickIpForPeer(remoteIp) {
-    const addrs = this._getRealAddrs();
+    const addrs = this.cachedAddrs.length > 0 ? this.cachedAddrs : this._getRealAddrs();
     if (addrs.length === 0) return '127.0.0.1';
     if (remoteIp && remoteIp !== '127.0.0.1') {
       // Exact match (e.g. host PC querying itself over its own NIC)
@@ -181,16 +189,23 @@ class MdnsResponder {
   _syncInterfaces() {
     if (!this.running || !this.sock || !this.active) return;
     const addrs = this._getRealAddrs();
+    this.cachedAddrs = addrs;
     const currentIps = new Set(addrs.map((a) => a.address));
 
-    // Join multicast group 224.0.0.251 on any newly appeared physical/SoftAP interface
+    // Join multicast group 224.0.0.251 explicitly on every physical/SoftAP interface
     for (const a of addrs) {
       if (!this.joinedIfaces.has(a.address)) {
         try {
           this.sock.addMembership(MDNS_ADDR, a.address);
           this.joinedIfaces.add(a.address);
           this._announceOnInterface(a.address);
-        } catch {}
+        } catch (err) {
+          // If OS already considers interface joined (EADDRINUSE), still track & announce it
+          if (err && err.code === 'EADDRINUSE') {
+            this.joinedIfaces.add(a.address);
+            this._announceOnInterface(a.address);
+          }
+        }
       }
     }
     // Prune gone interfaces
@@ -204,14 +219,17 @@ class MdnsResponder {
     // Bind lightweight HTTP Port 80 -> :8090 redirector on non-SoftAP LAN IPs
     // (SoftAP 192.168.137.1:80 is owned by HotspotKeepAlive which already redirects tv.local -> :8090)
     if (this.enablePort80Redirect) {
+      const now = Date.now();
       for (const a of addrs) {
         if (a.address === this.softApIp) continue;
-        if (!this.port80Servers.has(a.address)) {
-          this._startPort80Redirect(a.address);
-        }
+        if (this.port80Servers.has(a.address)) continue;
+        const retryAt = this.port80FailedUntil.get(a.address) || 0;
+        if (now < retryAt) continue;
+        this._startPort80Redirect(a.address);
       }
       for (const [ip, entry] of Array.from(this.port80Servers.entries())) {
         if (!currentIps.has(ip) || ip === this.softApIp) {
+          try { entry.srv.closeAllConnections?.(); } catch {}
           try { entry.srv.close(); } catch {}
           this.port80Servers.delete(ip);
         }
@@ -222,10 +240,14 @@ class MdnsResponder {
   _startPort80Redirect(bindIp) {
     try {
       const srv = http.createServer((req, res) => {
+        // Normalize request path so leading // or @evil.com cannot create an open redirect
+        let rawPath = String(req.url || '/');
+        if (!rawPath.startsWith('/')) rawPath = '/' + rawPath;
+        rawPath = rawPath.replace(/^\/+/, '/');
         // Redirect directly to numeric IPv4:8090 so WebRTC/WebSocket upgrades never stall on .local lookups
         res.writeHead(302, {
           'Cache-Control': 'no-store',
-          Location: `http://${bindIp}:${this.appPort}${req.url || '/'}`,
+          Location: `http://${bindIp}:${this.appPort}${rawPath}`,
         });
         res.end();
       });
@@ -234,14 +256,19 @@ class MdnsResponder {
       srv.on('error', () => {
         if (this.port80Servers.get(bindIp) === entry) {
           this.port80Servers.delete(bindIp);
+          // Back off 60s when Port 80 is busy (IIS/Apache/etc.) instead of churning every 5s
+          this.port80FailedUntil.set(bindIp, Date.now() + 60000);
         }
       });
       srv.listen(this.port80, bindIp, () => {
         if (this.port80Servers.get(bindIp) === entry) {
           entry.listening = true;
+          this.port80FailedUntil.delete(bindIp);
         }
       });
-    } catch {}
+    } catch {
+      this.port80FailedUntil.set(bindIp, Date.now() + 60000);
+    }
   }
 
   _announceOnInterface(ifaceIp) {
@@ -257,14 +284,19 @@ class MdnsResponder {
       }
     };
     sendOnce();
-    setTimeout(sendOnce, 1000);
+    const t = setTimeout(sendOnce, 1000);
+    if (t.unref) t.unref();
   }
 
   start() {
     this.stop();
     this.running = true;
     this.error = null;
+    this._bindSocket();
+  }
 
+  _bindSocket() {
+    if (!this.running) return;
     try {
       const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
       this.sock = sock;
@@ -272,8 +304,18 @@ class MdnsResponder {
       sock.on('error', (err) => {
         this.active = false;
         this.error = err ? `${err.code || 'ERR'}: ${err.message}` : 'mDNS error';
+        clearInterval(this.refreshTimer);
+        this.refreshTimer = null;
+        this.joinedIfaces.clear();
         try { sock.close(); } catch {}
         if (this.sock === sock) this.sock = null;
+        if (this.running && !this.retryTimer) {
+          this.retryTimer = setTimeout(() => {
+            this.retryTimer = null;
+            this._bindSocket();
+          }, 5000);
+          if (this.retryTimer.unref) this.retryTimer.unref();
+        }
       });
 
       sock.on('message', (msg, rinfo) => {
@@ -281,8 +323,8 @@ class MdnsResponder {
         if (!parsed) return;
 
         for (const q of parsed.questions) {
-          // Match A (1) or ANY (255) for tv.local / lanextend.local
-          if ((q.qtype !== 1 && q.qtype !== 255) || q.qclass !== 1) continue;
+          // Match A (1) or ANY (255), class IN (1) or ANY (255) for tv.local / lanextend.local
+          if ((q.qtype !== 1 && q.qtype !== 255) || (q.qclass !== 1 && q.qclass !== 255)) continue;
           if (!this.hostnames.includes(q.name)) continue;
 
           const answerIp = this._pickIpForPeer(rinfo.address);
@@ -295,10 +337,10 @@ class MdnsResponder {
               queryId: parsed.id,
               legacyUnicast: isLegacy,
             });
-            sock.send(uPkt, rinfo.port, rinfo.address, () => {});
+            try { sock.send(uPkt, rinfo.port, rinfo.address, () => {}); } catch {}
           }
 
-          if (!isLegacy) {
+          if (!isLegacy && !q.unicastPreferred) {
             const mPkt = buildMdnsAResponse({
               hostname: q.name,
               ip: answerIp,
@@ -309,25 +351,28 @@ class MdnsResponder {
               if (this.joinedIfaces.has(answerIp)) {
                 sock.setMulticastInterface(answerIp);
               }
+              sock.send(mPkt, this.mdnsPort, MDNS_ADDR, () => {});
             } catch {}
-            sock.send(mPkt, this.mdnsPort, MDNS_ADDR, () => {});
           }
         }
       });
 
       sock.bind(this.mdnsPort, () => {
-        if (this.sock !== sock) return;
+        if (this.sock !== sock || !this.running) return;
         this.active = true;
         this.error = null;
         try {
           sock.setMulticastTTL(255);
           sock.setMulticastLoopback(true);
         } catch {}
-        try {
-          sock.addMembership(MDNS_ADDR);
-        } catch {}
+        // Join each physical/SoftAP interface explicitly (avoids default-NIC EADDRINUSE hiding primary NIC!)
         this._syncInterfaces();
+        if (this.joinedIfaces.size === 0) {
+          try { sock.addMembership(MDNS_ADDR); } catch {}
+        }
+        clearInterval(this.refreshTimer);
         this.refreshTimer = setInterval(() => this._syncInterfaces(), 5000);
+        if (this.refreshTimer.unref) this.refreshTimer.unref();
       });
     } catch (e) {
       this.active = false;
@@ -339,14 +384,18 @@ class MdnsResponder {
     this.running = false;
     clearInterval(this.refreshTimer);
     this.refreshTimer = null;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     this.active = false;
     this.joinedIfaces.clear();
+    this.port80FailedUntil.clear();
 
     if (this.sock) {
       try { this.sock.close(); } catch {}
       this.sock = null;
     }
     for (const entry of this.port80Servers.values()) {
+      try { entry.srv.closeAllConnections?.(); } catch {}
       try { entry.srv.close(); } catch {}
     }
     this.port80Servers.clear();

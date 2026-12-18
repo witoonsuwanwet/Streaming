@@ -10,19 +10,27 @@ const { execFile } = require('child_process');
 function detectGpus() {
   return new Promise((resolve) => {
     const ps = `
-$gpus = @()
-Get-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*" -ErrorAction SilentlyContinue | ForEach-Object {
-  if ($_.DriverDesc) {
-    $gpus += [PSCustomObject]@{ name = $_.DriverDesc; driver = $_.DriverVersion }
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$gpus = New-Object System.Collections.Generic.List[object]
+try {
+  Get-CimInstance Win32_VideoController -ErrorAction Stop | Where-Object { $_.Status -eq 'OK' -and $_.Name } | ForEach-Object {
+    $gpus.Add([PSCustomObject]@{ name = $_.Name; driver = $_.DriverVersion })
+  }
+} catch {}
+if ($gpus.Count -eq 0) {
+  Get-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*" -ErrorAction SilentlyContinue | ForEach-Object {
+    if ($_.DriverDesc) {
+      $gpus.Add([PSCustomObject]@{ name = $_.DriverDesc; driver = $_.DriverVersion })
+    }
   }
 }
-$gpus | ConvertTo-Json -Compress
+if ($gpus.Count -eq 0) { Write-Output "[]" } else { $gpus | ConvertTo-Json -Compress }
 `;
     execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 5000, windowsHide: true }, (err, stdout) => {
       if (err || !stdout || !stdout.trim()) return resolve([]);
       try {
         const parsed = JSON.parse(stdout.trim());
-        const list = Array.isArray(parsed) ? parsed : [parsed];
+        const list = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
         // Filter out virtual / software display adapters
         const real = list.filter((g) => {
           const n = (g.name || '').toLowerCase();
@@ -32,7 +40,12 @@ $gpus | ConvertTo-Json -Compress
             !n.includes('virtual display') &&
             !n.includes('mttvdd') &&
             !n.includes('iddsample') &&
-            !n.includes('microsoft basic')
+            !n.includes('microsoft basic') &&
+            !n.includes('parsec') &&
+            !n.includes('vmware') &&
+            !n.includes('citrix') &&
+            !n.includes('remote desktop') &&
+            !n.includes('amyuni')
           );
         });
         resolve(real);
@@ -43,10 +56,12 @@ $gpus | ConvertTo-Json -Compress
   });
 }
 
-function classifyHardware(gpus, availableEncoders) {
-  const names = gpus.map((g) => g.name || '');
+function classifyHardware(gpus = [], availableEncoders = []) {
+  const safeGpus = Array.isArray(gpus) ? gpus : [];
+  const safeEncs = Array.isArray(availableEncoders) ? availableEncoders : [];
+  const names = safeGpus.map((g) => g.name || '');
   const joined = names.join(' | ').toLowerCase();
-  const encIds = availableEncoders.map((e) => e.id);
+  const encIds = safeEncs.map((e) => e.id);
   const cpuCores = os.cpus().length;
 
   let tier = 'eco';
@@ -60,7 +75,7 @@ function classifyHardware(gpus, availableEncoders) {
     recommendedEncoder = 'h264_nvenc';
     const nvName = names.find((n) => /nvidia|geforce|rtx|gtx|quadro/i.test(n)) || primaryGpu;
     primaryGpu = nvName;
-    if (/rtx\s*(30|40|50)|quadro\s*rtx|a[456]000|l40/i.test(nvName)) {
+    if (/rtx\s*(20|30|40|50|[2-6]000)|quadro\s*rtx|a[2456]000|l40/i.test(nvName)) {
       tier = 'ultra';
       tierLabel = 'Ultra (NVIDIA RTX NVENC)';
       maxRes = '3840x2160';
@@ -100,7 +115,7 @@ function classifyHardware(gpus, availableEncoders) {
       tierLabel = 'Ultra (AMD Radeon AMF)';
       maxRes = '3840x2160';
       maxConcurrent4k = 2;
-    } else if (/rx\s*(5|6)/i.test(amdName)) {
+    } else if (/rx\s*(5|6)|780m|880m|890m/i.test(amdName)) {
       tier = 'high';
       tierLabel = 'High (AMD Radeon AMF)';
       maxRes = '2560x1440';
@@ -132,71 +147,86 @@ function classifyHardware(gpus, availableEncoders) {
 
 /**
  * Computes optimal auto-adaptive video parameters (width, height, fps, bitrateKbps)
- * given the host hardware tier, network type ('ethernet' | 'wifi' | 'hotspot'),
+ * given the host hardware tier, network type ('ethernet' | 'wifi' | 'hotspot' | 'event'),
  * native display size, and number of currently active viewing streams.
+ *
+ * Designed for Capped-CQ VBR encoding: static slides naturally drop to ~150-400 kbps
+ * while keeping crisp 1080p text, and motion caps strictly under bitrateKbps so
+ * 3-4 simultaneous Extend TVs never saturate crowded event Wi-Fi/Hotspot airspace.
  */
 function computeAutoStreamProfile({ hardware, networkType = 'wifi', nativeWidth = 1920, nativeHeight = 1080, activeViewers = 1 }) {
   const n = Math.max(1, activeViewers);
   const tier = hardware ? hardware.tier : 'standard';
+  const nw = Math.max(64, Number(nativeWidth) || 1920);
+  const nh = Math.max(64, Number(nativeHeight) || 1080);
 
-  // Cap resolution by native display size so we never waste bandwidth upscaling
-  const capRes = (w, h) => {
-    if (nativeWidth < w || nativeHeight < h) {
-      return { width: nativeWidth || 1920, height: nativeHeight || 1080 };
-    }
-    return { width: w, height: h };
+  // Proportionally scale down to fit within maxW x maxH (or swapped for portrait displays) without upscaling or distorting aspect ratio
+  const capRes = (maxW, maxH) => {
+    const isPortrait = nh > nw;
+    const boundW = isPortrait ? maxH : maxW;
+    const boundH = isPortrait ? maxW : maxH;
+    const scale = Math.min(1, boundW / nw, boundH / nh);
+    return {
+      width: Math.max(64, Math.floor(nw * scale) & ~1),
+      height: Math.max(64, Math.floor(nh * scale) & ~1),
+    };
   };
 
-  // Hotspot / Mobile Wi-Fi mode: prioritize ultra-low latency & prevent Wi-Fi bufferbloat
-  if (networkType === 'hotspot') {
-    if (n >= 3) {
-      return { ...capRes(1280, 720), fps: 60, bitrateKbps: 2800 };
-    }
-    if (n === 2) {
-      return { ...capRes(1600, 900), fps: 60, bitrateKbps: 3500 };
-    }
-    return { ...capRes(1920, 1080), fps: 60, bitrateKbps: 4500 };
-  }
-
-  // Tier-based profiles for Wi-Fi 5GHz / Gigabit LAN
+  // Compute hardware-tier ceiling FIRST so weak (eco/CPU) PCs are never overloaded even on Hotspot/Event!
   const isLan = networkType === 'ethernet';
-
+  let prof;
   if (tier === 'ultra') {
-    if (n === 1) {
-      return { ...capRes(3840, 2160), fps: 60, bitrateKbps: isLan ? 24000 : 18000 };
-    }
-    if (n === 2) {
-      return { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 14000 : 10000 };
-    }
-    return { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 10000 : 7500 };
+    if (n === 1) prof = { ...capRes(3840, 2160), fps: 60, bitrateKbps: isLan ? 24000 : 14000 };
+    else if (n === 2) prof = { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 14000 : 7500 };
+    else prof = { ...capRes(isLan ? 2560 : 1920, isLan ? 1440 : 1080), fps: isLan ? 60 : 30, bitrateKbps: isLan ? 10000 : 3400 };
+  } else if (tier === 'high') {
+    if (n === 1) prof = { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 12000 : 7500 };
+    else if (n === 2) prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 8000 : 5000 };
+    else prof = { ...capRes(1920, 1080), fps: isLan ? 60 : 30, bitrateKbps: isLan ? 6000 : 3000 };
+  } else if (tier === 'standard') {
+    if (n === 1) prof = { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 10000 : 6000 };
+    else if (n === 2) prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 6000 : 4200 };
+    else prof = { ...capRes(1920, 1080), fps: isLan ? 60 : 30, bitrateKbps: isLan ? 4500 : 2600 };
+  } else {
+    // Eco (CPU software only)
+    if (n >= 2) prof = { ...capRes(1280, 720), fps: 30, bitrateKbps: 2000 };
+    else prof = { ...capRes(1280, 720), fps: 30, bitrateKbps: 2800 };
   }
 
-  if (tier === 'high') {
-    if (n === 1) {
-      return { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 12000 : 9000 };
+  // Crowded Event mode: keep crisp 1080p resolution for sharp slides/text while slashing RF airtime via 30fps + tight VBR ceiling
+  if (networkType === 'event') {
+    const evBudget = n >= 3
+      ? { maxW: 1920, maxH: 1080, fps: 30, bitrateKbps: 1600 }
+      : n === 2
+      ? { maxW: 1920, maxH: 1080, fps: 30, bitrateKbps: 2000 }
+      : { maxW: 1920, maxH: 1080, fps: 30, bitrateKbps: 2600 };
+    const evRes = capRes(evBudget.maxW, evBudget.maxH);
+    if (prof.width * prof.height > evRes.width * evRes.height) {
+      prof.width = evRes.width;
+      prof.height = evRes.height;
     }
-    if (n === 2) {
-      return { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 8000 : 6000 };
-    }
-    return { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 6000 : 4500 };
+    prof.fps = Math.min(prof.fps, evBudget.fps);
+    prof.bitrateKbps = Math.min(prof.bitrateKbps, evBudget.bitrateKbps);
+    return prof;
   }
 
-  if (tier === 'standard') {
-    if (n === 1) {
-      // Single active viewer on Intel UHD 730 can smoothly push up to 2K60 or crisp 1080p60
-      return { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 10000 : 6500 };
+  // Clamp against Hotspot / PC SoftAP budget: keep sharp 1080p@30fps on 2-4 Extend screens instead of blurry 720p@60fps!
+  if (networkType === 'hotspot') {
+    const hsBudget = n >= 3
+      ? { maxW: 1920, maxH: 1080, fps: 30, bitrateKbps: 2000 }
+      : n === 2
+      ? { maxW: 1920, maxH: 1080, fps: 30, bitrateKbps: 2600 }
+      : { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 3800 };
+    const hsRes = capRes(hsBudget.maxW, hsBudget.maxH);
+    if (prof.width * prof.height > hsRes.width * hsRes.height) {
+      prof.width = hsRes.width;
+      prof.height = hsRes.height;
     }
-    if (n === 2) {
-      return { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 6000 : 4500 };
-    }
-    return { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 4500 : 3500 };
+    prof.fps = Math.min(prof.fps, hsBudget.fps);
+    prof.bitrateKbps = Math.min(prof.bitrateKbps, hsBudget.bitrateKbps);
   }
 
-  // Eco (CPU software only)
-  if (n >= 2) {
-    return { ...capRes(1280, 720), fps: 30, bitrateKbps: 2500 };
-  }
-  return { ...capRes(1280, 720), fps: 60, bitrateKbps: 3500 };
+  return prof;
 }
 
 module.exports = {
