@@ -18,6 +18,10 @@ var (
 	procSetProcessDpiAwarenessCtx = user32.NewProc("SetProcessDpiAwarenessContext")
 	procMapVirtualKeyW            = user32.NewProc("MapVirtualKeyW")
 	procVkKeyScanW                = user32.NewProc("VkKeyScanW")
+	procVkKeyScanExW              = user32.NewProc("VkKeyScanExW")
+	procGetForegroundWindow       = user32.NewProc("GetForegroundWindow")
+	procGetWindowThreadProcessId  = user32.NewProc("GetWindowThreadProcessId")
+	procGetKeyboardLayout         = user32.NewProc("GetKeyboardLayout")
 )
 
 const (
@@ -300,7 +304,21 @@ func handleKey(cmd Command) {
 		if vk == 0 {
 			runes := []rune(cmd.Key)
 			if len(runes) == 1 {
-				r, _, _ := procVkKeyScanW.Call(uintptr(uint16(runes[0])))
+				// Use focused window's active keyboard layout (Thai/English) instead of input-agent's own layout (R3-28)
+				var hkl uintptr
+				fgHwnd, _, _ := procGetForegroundWindow.Call()
+				if fgHwnd != 0 {
+					tid, _, _ := procGetWindowThreadProcessId.Call(fgHwnd, 0)
+					if tid != 0 {
+						hkl, _, _ = procGetKeyboardLayout.Call(tid)
+					}
+				}
+				var r uintptr
+				if hkl != 0 && procVkKeyScanExW.Find() == nil {
+					r, _, _ = procVkKeyScanExW.Call(uintptr(uint16(runes[0])), hkl)
+				} else {
+					r, _, _ = procVkKeyScanW.Call(uintptr(uint16(runes[0])))
+				}
 				v := int16(r)
 				if v != -1 {
 					vk = uint16(v & 0xFF)

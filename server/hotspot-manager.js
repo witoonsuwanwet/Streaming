@@ -6,10 +6,11 @@ const { spawn, execFile } = require('child_process');
 const HotspotKeepAlive = require('./hotspot-keepalive');
 
 class HotspotManager {
-  constructor({ rootDir, httpPort, settings }) {
+  constructor({ rootDir, httpPort, settings, onStatusChange = null }) {
     this.scriptPath = path.join(rootDir, 'scripts', 'offline-hotspot.ps1');
     this.httpPort = httpPort;
     this.settings = settings;
+    this.onStatusChange = typeof onStatusChange === 'function' ? onStatusChange : null;
     this.proc = null;
     this.status = 'stopped'; // 'stopped' | 'starting' | 'running' | 'error'
     this.ssid = (settings.hotspot && settings.hotspot.ssid) || 'LAN-Extend-TV';
@@ -29,6 +30,13 @@ class HotspotManager {
     });
     // Clean any leftover ICS hosts entries from an earlier unexpected crash
     this.keepAlive.cleanupHostsFallback(false);
+  }
+
+  _emitStatusChange() {
+    if (!this.onStatusChange) return;
+    try {
+      this.onStatusChange(this.getStatus());
+    } catch {}
   }
 
   isAvailable() {
@@ -127,9 +135,11 @@ class HotspotManager {
               if (this.status === 'running') {
                 this._runningSince = Date.now();
                 this.keepAlive.start(this.ip || '192.168.137.1');
+                this._emitStatusChange();
                 done();
               } else if (this.status === 'error') {
                 this.keepAlive.stop();
+                this._emitStatusChange();
                 done();
               }
             } catch {}
@@ -162,6 +172,7 @@ class HotspotManager {
           this.status = 'stopped';
           this.ip = null;
           this.error = null;
+          this._emitStatusChange();
           done();
           return;
         }
@@ -172,6 +183,7 @@ class HotspotManager {
           this.status = 'error';
           this.error = errTail.trim() || `Hotspot process exited (code ${code})`;
         }
+        this._emitStatusChange();
         done();
         // Auto-recover with exponential backoff (capped at 5 retries) if SoftAP helper dropped after running
         if (wasRunning && !this.stopping && this._retryCount < 5) {

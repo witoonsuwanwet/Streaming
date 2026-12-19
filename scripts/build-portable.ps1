@@ -34,15 +34,26 @@ $reqBins = @(
     "ffmpeg.exe",
     "webrtc-engine.exe",
     "audio-capture.exe",
+    "wgc-capture.exe",
     "input-agent.exe",
-    "vdd-helper.exe",
-    "cloudflared.exe"
+    "vdd-helper.exe"
 )
 foreach ($b in $reqBins) {
     $src = Join-Path $RootDir "bin\$b"
     if (-not (Test-Path $src)) { throw "Missing required binary: $src" }
     Copy-Item -Path $src -Destination "$StageDir\bin\$b" -Force
     Write-Host "  [BIN] $b"
+}
+# Optional binaries (e.g. cloudflared.exe for online backup tunnel, R3-35)
+$optBins = @("cloudflared.exe")
+foreach ($b in $optBins) {
+    $src = Join-Path $RootDir "bin\$b"
+    if (Test-Path $src) {
+        Copy-Item -Path $src -Destination "$StageDir\bin\$b" -Force
+        Write-Host "  [OPT] $b"
+    } else {
+        Write-Warning "Optional binary missing (skipped): $src"
+    }
 }
 
 # 5. Bundle standalone node.exe (resolve real process.execPath so Volta/fnm/Chocolatey shims are never packaged!)
@@ -75,7 +86,7 @@ $cleanConfig = @'
   "webrtcHttpPort": 8889,
   "webrtcMediaPort": 8189,
   "encoder": "auto",
-  "h264Profile": "baseline",
+  "h264Profile": "high",
   "autoQuality": true,
   "onDemandEncoding": true,
   "networkMode": "auto",
@@ -130,7 +141,7 @@ $cleanConfig = @'
     "fps": 60,
     "bitrateKbps": 6000,
     "allowControl": false,
-    "audioMode": "system"
+    "audioMode": "display"
   },
   "hotspot": {
     "ssid": "LAN-Extend-TV",
@@ -157,6 +168,7 @@ $readme = @"
    - ขั้นที่ 1:
      [1] Extend + Duplicate  = สร้างจอเสมือนแยกอิสระ (ต้องลง VDD ครั้งแรก) + แชร์ Duplicate ได้ด้วย
      [2] Duplicate Only      = แชร์จอจริงจอไหนก็ได้ไปกี่เครื่องก็ได้ทันที (ไม่ต้องลง VDD!)
+     [3] Windows Mode        = ส่งหน้าต่างโปรแกรมที่เปิดอยู่ขึ้นหน้าเว็บ TV โดยตรง (1 หน้าต่าง = 1 จอแยก ไม่ต้องลง VDD!)
    - ขั้นที่ 2:
      [1] Offline LAN / Wi-Fi  = ใช้ Wi-Fi / Router วงเดียวกัน (เร็วสุด 100% ไม่ง้อเน็ต)
      [2] PC Offline Hotspot   = ให้โน้ตบุ๊กปล่อย Wi-Fi เองแบบ Offline 100% (ไม่ต้องมีเน็ต ไม่ต้องใช้มือถือ/Router!)

@@ -312,7 +312,7 @@ class TvCaster {
     this.httpPort = httpPort;
 
     this.discoveredTvs = new Map(); // ip -> tv object
-    this.browserTvs = new Map();    // sessionId -> { socket, sessionId, ip, deviceLabel, currentScreen, connectedAt }
+    this.browserTvs = new Map();    // sessionId -> { socket, sessionId, ip, deviceLabel, currentScreen, deviceStandby, connectedAt }
     this.tsProcs = new Set();       // active FFmpeg MPEG-TS processes (cleaned up on stopAll)
     this.scanPromise = null;
     this.lastScanAt = 0;
@@ -351,14 +351,25 @@ class TvCaster {
       ip: clientIp,
       deviceLabel: safeLabel,
       currentScreen: null,
+      deviceStandby: false,
       connectedAt: Date.now(),
     };
     this.browserTvs.set(sessionId, entry);
 
+    const maxWsBufBytes = MAX_WS_PAYLOAD_BYTES * 2;
     let buffer = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+    const killWsOversized = () => {
+      buffer = Buffer.alloc(0);
+      try {
+        if (!socket.destroyed && socket.writable) {
+          socket.write(Buffer.from([0x88, 0x02, 0x03, 0xf1])); // WS Close 1009 Too Big
+        }
+      } catch {}
+      try { socket.destroy(); } catch {}
+    };
     const processBuffer = () => {
-      if (buffer.length > MAX_WS_PAYLOAD_BYTES * 2) {
-        socket.end();
+      if (buffer.length > maxWsBufBytes) {
+        killWsOversized();
         return;
       }
       while (buffer.length >= 2) {
@@ -374,14 +385,14 @@ class TvCaster {
           if (buffer.length < 10) return;
           const big = buffer.readBigUInt64BE(2);
           if (big > BigInt(MAX_WS_PAYLOAD_BYTES)) {
-            socket.end();
+            killWsOversized();
             return;
           }
           payloadLen = Number(big);
           offset = 10;
         }
         if (payloadLen > MAX_WS_PAYLOAD_BYTES) {
-          socket.end();
+          killWsOversized();
           return;
         }
         const maskSize = masked ? 4 : 0;
@@ -410,10 +421,15 @@ class TvCaster {
           try {
             const msg = JSON.parse(payload.toString('utf8'));
             if (msg.type === 'state') {
-              const sid = typeof msg.screenId === 'string' && /^(tv\d+|mirror)$/.test(msg.screenId) ? msg.screenId : null;
+              const sid = typeof msg.screenId === 'string' && /^(tv\d+|mirror|win_[0-9a-f]+)$/i.test(msg.screenId)
+                ? msg.screenId.toLowerCase()
+                : null;
               entry.currentScreen = sid;
               if (typeof msg.deviceLabel === 'string' && msg.deviceLabel.trim()) {
                 entry.deviceLabel = msg.deviceLabel.trim().slice(0, 40);
+              }
+              if (typeof msg.deviceStandby === 'boolean') {
+                entry.deviceStandby = msg.deviceStandby;
               }
             } else if (msg.type === 'ping') {
               // Bidirectional Wi-Fi keepalive echo so Android TV / SoftAP never sleeps on idle
@@ -427,6 +443,10 @@ class TvCaster {
     };
     if (buffer.length > 0) processBuffer();
     socket.on('data', (chunk) => {
+      if (buffer.length + chunk.length > maxWsBufBytes) {
+        killWsOversized();
+        return;
+      }
       buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
       processBuffer();
     });
@@ -446,8 +466,9 @@ class TvCaster {
     if (!entry || entry.socket.destroyed || !entry.socket.writable) {
       return { ok: false, error: 'TV Browser offline' };
     }
+    entry.deviceStandby = false;
     const payload = screenId
-      ? JSON.stringify({ type: 'cast', screenId })
+      ? JSON.stringify({ type: 'cast', screenId, clearStandby: true })
       : JSON.stringify({ type: 'stop-cast' });
     try {
       entry.socket.write(encodeWsText(payload));
@@ -455,6 +476,52 @@ class TvCaster {
     } catch {
       return { ok: false, error: 'TV Browser write failed' };
     }
+  }
+
+  setBrowserStandby(sessionId, standby, standbyConfig = null) {
+    const entry = this.browserTvs.get(sessionId);
+    if (!entry || entry.socket.destroyed || !entry.socket.writable) {
+      return { ok: false, error: 'TV Browser offline' };
+    }
+    const nextStandby = Boolean(standby);
+    entry.deviceStandby = nextStandby;
+    const msg = { type: 'device-standby', standby: nextStandby };
+    if (standbyConfig && typeof standbyConfig === 'object') {
+      msg.standbyConfig = standbyConfig;
+    }
+    try {
+      entry.socket.write(encodeWsText(JSON.stringify(msg)));
+      return { ok: true, standby: nextStandby, entry };
+    } catch {
+      return { ok: false, error: 'TV Browser write failed' };
+    }
+  }
+
+  notifyChannelClosed(screenId, info = {}) {
+    const lowId = typeof screenId === 'string' ? screenId.toLowerCase() : '';
+    if (!lowId) return 0;
+    const frame = encodeWsText(JSON.stringify({
+      type: 'channel-closed',
+      screenId: lowId,
+      reason: info.reason || 'window-closed',
+      title: info.windowTitle || info.name || '',
+    }));
+    let notified = 0;
+    for (const entry of this.browserTvs.values()) {
+      if (!entry) continue;
+      const wasWatching = entry.currentScreen === lowId;
+      if (wasWatching) {
+        entry.currentScreen = null;
+        entry.deviceStandby = false;
+      }
+      if (entry.socket && !entry.socket.destroyed && entry.socket.writable && entry.socket.writableLength < 65536) {
+        try {
+          entry.socket.write(frame);
+          if (wasWatching) notified++;
+        } catch {}
+      }
+    }
+    return notified;
   }
 
   broadcastJson(obj) {
@@ -472,6 +539,7 @@ class TvCaster {
       ip: e.ip,
       deviceLabel: e.deviceLabel,
       currentScreen: e.currentScreen,
+      deviceStandby: Boolean(e.deviceStandby),
       uptimeSec: Math.floor((Date.now() - e.connectedAt) / 1000),
     }));
   }

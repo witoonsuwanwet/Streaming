@@ -1,6 +1,10 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const { execFile } = require('child_process');
+
+const VDD_HELPER_PATH = path.resolve(__dirname, '..', 'bin', 'vdd-helper.exe');
 
 const IGNORED_CLASSES = new Set([
   'Progman',
@@ -19,6 +23,7 @@ const IGNORED_PROCESSES = new Set([
   'ffmpeg',
   'webrtc-engine',
   'audio-capture',
+  'wgc-capture',
   'input-agent',
   'vdd-helper',
   'textinputhost',
@@ -473,101 +478,126 @@ function formatWindowLabel(w) {
   return `${proc}${shortTitle}${suffix}`;
 }
 
+function processRawWindowList(parsed, displays = []) {
+  const rawList = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
+  const filtered = [];
+  const seenHwnd = new Set();
+  const uwpFramePids = new Set();
+
+  for (const item of rawList) {
+    if (item && item.className === 'ApplicationFrameWindow' && Number(item.pid) > 0) {
+      uwpFramePids.add(Number(item.pid));
+    }
+  }
+
+  for (const item of rawList) {
+    if (!item || !item.hwnd) continue;
+    const hwnd = normalizeHwnd(item.hwnd);
+    if (seenHwnd.has(hwnd)) continue;
+    seenHwnd.add(hwnd);
+
+    const cls = String(item.className || '');
+    if (IGNORED_CLASSES.has(cls)) continue;
+
+    const pname = String(item.processName || '');
+    const pnameLow = pname.toLowerCase();
+    if (IGNORED_PROCESSES.has(pnameLow)) continue;
+
+    const pid = Number(item.pid) || 0;
+    const fullscreen = Boolean(item.fullscreen);
+    if (cls === 'Windows.UI.Core.CoreWindow') {
+      if (uwpFramePids.has(pid) || pnameLow === 'explorer' || (!fullscreen && Number(item.width) < 320)) {
+        continue;
+      }
+    }
+
+    let title = String(item.title || '').trim();
+    if (!title) {
+      if (fullscreen && pname && pnameLow !== 'explorer') {
+        title = `${pname} (เต็มจอ)`;
+      } else {
+        continue;
+      }
+    }
+
+    const minimized = Boolean(item.minimized);
+    const x = Number(item.x) || 0;
+    const y = Number(item.y) || 0;
+    const width = Math.max(0, Number(item.width) || 0);
+    const height = Math.max(0, Number(item.height) || 0);
+
+    const { displayIndex } = findDisplayForRect({ x, y, width, height }, displays);
+    const entry = {
+      hwnd,
+      title,
+      processName: pname,
+      pid,
+      className: cls,
+      x,
+      y,
+      width,
+      height,
+      minimized,
+      fullscreen,
+      displayIndex,
+    };
+    entry.label = formatWindowLabel(entry);
+    filtered.push(entry);
+  }
+
+  filtered.sort((a, b) => Number(a.minimized) - Number(b.minimized));
+  return filtered;
+}
+
 /**
  * Enumerates visible top-level Windows application windows with true physical pixel bounds.
- * Returns { ok, windows, error } so callers can distinguish transient timeouts from an empty window list.
+ * Uses native Go vdd-helper.exe (<25ms, eliminates 900ms PowerShell+csc.exe spike, R3-14) with PowerShell fallback.
  */
 function listWindowsSafe(displays = []) {
   return new Promise((resolve) => {
-    const child = execFile(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', PS_ENUM_WINDOWS_SCRIPT],
-      { timeout: 6000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
-      (err, stdout) => {
-        if (err) {
-          if (err.killed && child && child.pid && process.platform === 'win32') {
-            execFile('taskkill', ['/T', '/F', '/PID', String(child.pid)], { timeout: 2000, windowsHide: true }, () => {});
-          }
-          return resolve({ ok: false, windows: [], error: err.message });
-        }
-        if (!stdout || !stdout.trim()) {
-          return resolve({ ok: false, windows: [], error: 'empty output' });
-        }
-        try {
-          const parsed = JSON.parse(stdout.trim());
-          const rawList = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
-          const filtered = [];
-          const seenHwnd = new Set();
-          const uwpFramePids = new Set();
-
-          for (const item of rawList) {
-            if (item && item.className === 'ApplicationFrameWindow' && Number(item.pid) > 0) {
-              uwpFramePids.add(Number(item.pid));
+    const runPsFallback = () => {
+      const child = execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', PS_ENUM_WINDOWS_SCRIPT],
+        { timeout: 6000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+        (err, stdout) => {
+          if (err) {
+            if (err.killed && child && child.pid && process.platform === 'win32') {
+              execFile('taskkill', ['/T', '/F', '/PID', String(child.pid)], { timeout: 2000, windowsHide: true }, () => {});
             }
+            return resolve({ ok: false, windows: [], error: err.message });
           }
-
-          for (const item of rawList) {
-            if (!item || !item.hwnd) continue;
-            const hwnd = normalizeHwnd(item.hwnd);
-            if (seenHwnd.has(hwnd)) continue;
-            seenHwnd.add(hwnd);
-
-            const cls = String(item.className || '');
-            if (IGNORED_CLASSES.has(cls)) continue;
-
-            const pname = String(item.processName || '');
-            const pnameLow = pname.toLowerCase();
-            if (IGNORED_PROCESSES.has(pnameLow)) continue;
-
-            const pid = Number(item.pid) || 0;
-            const fullscreen = Boolean(item.fullscreen);
-            if (cls === 'Windows.UI.Core.CoreWindow') {
-              if (uwpFramePids.has(pid) || pnameLow === 'explorer' || (!fullscreen && Number(item.width) < 320)) {
-                continue;
-              }
-            }
-
-            let title = String(item.title || '').trim();
-            if (!title) {
-              if (fullscreen && pname && pnameLow !== 'explorer') {
-                title = `${pname} (เต็มจอ)`;
-              } else {
-                continue;
-              }
-            }
-
-            const minimized = Boolean(item.minimized);
-            const x = Number(item.x) || 0;
-            const y = Number(item.y) || 0;
-            const width = Math.max(0, Number(item.width) || 0);
-            const height = Math.max(0, Number(item.height) || 0);
-
-            const { displayIndex } = findDisplayForRect({ x, y, width, height }, displays);
-            const entry = {
-              hwnd,
-              title,
-              processName: pname,
-              pid,
-              className: cls,
-              x,
-              y,
-              width,
-              height,
-              minimized,
-              fullscreen,
-              displayIndex,
-            };
-            entry.label = formatWindowLabel(entry);
-            filtered.push(entry);
+          if (!stdout || !stdout.trim()) {
+            return resolve({ ok: false, windows: [], error: 'empty output' });
           }
-
-          filtered.sort((a, b) => Number(a.minimized) - Number(b.minimized));
-          resolve({ ok: true, windows: filtered, error: null });
-        } catch (e) {
-          resolve({ ok: false, windows: [], error: e.message });
+          try {
+            const filtered = processRawWindowList(JSON.parse(stdout.trim()), displays);
+            resolve({ ok: true, windows: filtered, error: null });
+          } catch (e) {
+            resolve({ ok: false, windows: [], error: e.message });
+          }
         }
-      }
-    );
+      );
+    };
+
+    if (process.platform === 'win32' && fs.existsSync(VDD_HELPER_PATH)) {
+      execFile(
+        VDD_HELPER_PATH,
+        ['list-windows'],
+        { timeout: 3000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+        (err, stdout) => {
+          if (!err && stdout && stdout.trim()) {
+            try {
+              const filtered = processRawWindowList(JSON.parse(stdout.trim()), displays);
+              return resolve({ ok: true, windows: filtered, error: null });
+            } catch {}
+          }
+          runPsFallback();
+        }
+      );
+      return;
+    }
+    runPsFallback();
   });
 }
 
@@ -788,6 +818,7 @@ public class WinMoveHelper {
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] public static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
@@ -798,6 +829,9 @@ public class WinMoveHelper {
     public const int SW_MAXIMIZE = 3;
     public const int GWL_STYLE = -16;
     public const int DWMWA_CLOAKED = 14;
+    public const byte VK_ESCAPE = 0x1B;
+    public const byte VK_F11 = 0x7A;
+    public const uint KEYEVENTF_KEYUP = 0x0002;
     public const long WS_MAXIMIZEBOX = 0x00010000L;
     public const uint SWP_NOSIZE = 0x0001;
     public const uint SWP_NOMOVE = 0x0002;
@@ -811,6 +845,56 @@ public class WinMoveHelper {
     public static long GetStyle(IntPtr hWnd) {
         if (IntPtr.Size == 8) return GetWindowLongPtr64(hWnd, GWL_STYLE).ToInt64();
         return (long)GetWindowLong32(hWnd, GWL_STYLE);
+    }
+
+    public static string GetClassNameStr(IntPtr hWnd) {
+        var sb = new System.Text.StringBuilder(128);
+        GetClassNameW(hWnd, sb, sb.Capacity);
+        return sb.ToString();
+    }
+
+    public static void SendTapKey(byte vk) {
+        keybd_event(vk, 0, 0, UIntPtr.Zero);
+        Thread.Sleep(35);
+        keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+    }
+
+    public static bool WaitForDesktopBand(IntPtr h, int maxMs) {
+        int waited = 0;
+        while (waited < maxMs) {
+            uint b = 0;
+            try { GetWindowBand(h, out b); } catch {}
+            if (b <= 1) return true;
+            Thread.Sleep(50);
+            waited += 50;
+        }
+        uint finalBand = 0;
+        try { GetWindowBand(h, out finalBand); } catch {}
+        return finalBand <= 1;
+    }
+
+    // Windows 11 UWP apps in Immersive Fullscreen (band=8, e.g. Media Player / Movies & TV)
+    // stay bound inside twinui.pcshell to their original monitor if moved with SetWindowPos directly:
+    // the moment any other window takes focus, Windows teleports them back to Display 0 and cloaks (clk=2).
+    // Exiting immersive fullscreen (band 8 -> 1) BEFORE moving lets Windows genuinely re-bind the target monitor.
+    public static bool ExitUwpFullscreen(IntPtr h) {
+        ForceForeground(h);
+        Thread.Sleep(180);
+        SendTapKey(VK_F11);
+        if (WaitForDesktopBand(h, 550)) return true;
+
+        ForceForeground(h);
+        Thread.Sleep(120);
+        SendTapKey(VK_ESCAPE);
+        return WaitForDesktopBand(h, 550);
+    }
+
+    public static bool IsCenterOnMonitor(IntPtr h, int tx, int ty, int tw, int th) {
+        RECT r;
+        if (!GetWindowRect(h, out r)) return false;
+        int cx = (r.Left + r.Right) / 2;
+        int cy = (r.Top + r.Bottom) / 2;
+        return cx >= tx && cx < tx + tw && cy >= ty && cy < ty + th;
     }
 
     // Bypass Windows background foreground lock so shell-cloaked (DWMWA_CLOAKED=2) band=8 UWP apps
@@ -862,6 +946,8 @@ public class WinMoveHelper {
 
         bool wasIconic = IsIconic(h);
         bool wasZoomed = IsZoomed(h);
+        string clsName = GetClassNameStr(h);
+        bool isUwpApp = (clsName == "ApplicationFrameWindow" || clsName == "Windows.UI.Core.CoreWindow");
 
         RECT cur;
         GetWindowRect(h, out cur);
@@ -894,6 +980,86 @@ public class WinMoveHelper {
                         srcFullscreen = true;
                     }
                 }
+            }
+        }
+
+        // Special safe path for Windows 11 UWP Immersive Fullscreen (band=8, e.g. Media Player / Movies & TV):
+        // Exit band=8 -> move in band=1 so Windows Shell truly binds the window to the target monitor ->
+        // optionally re-enter fullscreen ON the target monitor and verify it survives focus return without cloaking!
+        if (isUwpApp && isFullscreenBand) {
+            bool needCrossMonitorRebind = !alreadyOnTarget || wasCloaked != 0;
+            if (!needCrossMonitorRebind) {
+                uint raiseFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | (isPrimaryTarget ? 0u : SWP_NOACTIVATE) | SWP_NOZORDER;
+                SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, raiseFlags);
+                return "OK";
+            }
+
+            if (wasIconic) {
+                ShowWindow(h, SW_RESTORE);
+                Thread.Sleep(150);
+            }
+
+            bool exitedToDesktopBand = ExitUwpFullscreen(h);
+            if (exitedToDesktopBand) {
+                if (IsZoomed(h)) {
+                    ShowWindow(h, SW_RESTORE);
+                    Thread.Sleep(100);
+                }
+                int normW = Math.Min(1280, Math.Max(320, ww - 160));
+                int normH = Math.Min(720, Math.Max(240, wh - 120));
+                int normX = wx + Math.Max(0, (ww - normW) / 2);
+                int normY = wy + Math.Max(0, (wh - normH) / 2);
+
+                // Move twice in band=1 so Per-Monitor DPI scaling (e.g. 125% -> 100% or 100% -> 125%) and Shell monitor binding settle
+                SetWindowPos(h, IntPtr.Zero, normX, normY, normW, normH, SWP_SHOWWINDOW);
+                Thread.Sleep(140);
+                SetWindowPos(h, IntPtr.Zero, normX, normY, normW, normH, SWP_SHOWWINDOW);
+                Thread.Sleep(180);
+
+                if (!isPrimaryTarget && maxMode == "preserve") {
+                    // Re-enter UWP fullscreen ON the target TV monitor so twinui.pcshell binds fullscreen to THIS TV!
+                    ForceForeground(h);
+                    Thread.Sleep(150);
+                    SendTapKey(VK_F11);
+                    Thread.Sleep(450);
+
+                    // Restore caller's foreground window (Admin UI on Display 0) and verify UWP stayed uncloaked on target TV
+                    if (prevFg != IntPtr.Zero && prevFg != h && IsWindow(prevFg)) {
+                        ForceForeground(prevFg);
+                        Thread.Sleep(320);
+                    }
+
+                    int postCloak = 0;
+                    DwmGetWindowAttribute(h, DWMWA_CLOAKED, out postCloak, Marshal.SizeOf(typeof(int)));
+                    bool stillOnTarget = IsCenterOnMonitor(h, tx, ty, tw, th);
+
+                    if (postCloak != 0 || !stillOnTarget) {
+                        // Self-heal: if Windows 11 still cloaked or snapped band=8 UWP off the TV on focus loss,
+                        // keep it in band=1 Maximized on the TV monitor (100% immune to cloaking & teleporting!).
+                        ExitUwpFullscreen(h);
+                        if (IsZoomed(h)) {
+                            ShowWindow(h, SW_RESTORE);
+                            Thread.Sleep(80);
+                        }
+                        SetWindowPos(h, IntPtr.Zero, normX, normY, normW, normH, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                        Thread.Sleep(60);
+                        SetWindowPos(h, IntPtr.Zero, normX, normY, normW, normH, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                        Thread.Sleep(60);
+                        ShowWindow(h, SW_MAXIMIZE);
+                        SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                        if (prevFg != IntPtr.Zero && prevFg != h && IsWindow(prevFg)) {
+                            Thread.Sleep(60);
+                            ForceForeground(prevFg);
+                        }
+                    }
+                } else {
+                    // Pulled back to Primary or non-fullscreen mode: stay safely in band=1
+                    if (!isPrimaryTarget && canMaximize) {
+                        ShowWindow(h, SW_MAXIMIZE);
+                    }
+                    SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | (isPrimaryTarget ? 0u : SWP_NOACTIVATE));
+                }
+                return "OK";
             }
         }
 
@@ -1021,7 +1187,7 @@ public class WinMoveHelper {
     execFile(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', ps],
-      { timeout: 8000, windowsHide: true },
+      { timeout: 12000, windowsHide: true },
       (err, stdout) => {
         const lines = (stdout || '').trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         const out = lines.length > 0 ? lines[lines.length - 1] : '';

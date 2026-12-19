@@ -44,8 +44,16 @@ function getLanAddresses(opts = {}) {
       if (addr.address.startsWith('169.254.')) continue; // APIPA
       const isVpnAddr = isVirtual || addr.address.startsWith('26.') || addr.address.startsWith('25.');
 
+      const isUsbTether =
+        !isVpnAddr &&
+        (lower.includes('rndis') ||
+          lower.includes('usb') ||
+          lower.includes('apple mobile device ethernet') ||
+          lower.includes('android'));
+
       let priority = 60;
       if (isVpnAddr) priority = 10;
+      else if (isUsbTether) priority = 98; // USB-C Phone Tether (wired host->phone hop, R3-11)
       else if (lower.includes('local area connection*')) priority = 95; // Windows Mobile Hotspot
       else if (lower.includes('wi-fi') || lower.includes('wifi') || lower.includes('wlan')) priority = 90;
       else if (lower.includes('ethernet') || /\blan\b/.test(lower)) priority = 100;
@@ -55,6 +63,7 @@ function getLanAddresses(opts = {}) {
         address: addr.address,
         netmask: addr.netmask,
         isVirtual: isVpnAddr,
+        isUsbTether,
         priority,
       });
     }

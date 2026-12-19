@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +17,7 @@ import (
 	"github.com/pion/interceptor"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/media"
 )
 
 func TestEncodePlayoutDelayExt(t *testing.T) {
@@ -134,8 +138,8 @@ func TestFramePacer30FpsAndIdlePauseRecovery(t *testing.T) {
 	// Simulate 3-second static screen pause
 	cur = cur.Add(3 * time.Second)
 	pauseDur := p.nextDuration(cur)
-	if pauseDur != 250*time.Millisecond {
-		t.Fatalf("after 3s idle pause: dur = %v, want clamped 250ms", pauseDur)
+	if pauseDur != 100*time.Millisecond {
+		t.Fatalf("after 3s idle pause: dur = %v, want clamped 100ms", pauseDur)
 	}
 
 	// Resuming immediately at 30fps must snap back to steady 33.33ms with zero residual stutter!
@@ -159,6 +163,41 @@ func TestFramePacerSlowCaptureRateSync(t *testing.T) {
 		if got != 100*time.Millisecond {
 			t.Fatalf("slow 10fps frame %d: dur = %v, want 100ms", i, got)
 		}
+	}
+}
+
+func TestFramePacerSlowCaptureZeroDriftVsWallClock(t *testing.T) {
+	// Regression: sustained 17fps (58ms) and 39fps (25.6ms) on a 60fps channel must NEVER lose RTP time
+	// against wall clock (and Audio RTP clock), preventing Chrome jitterBufferDelay >900ms runaway!
+	for _, tc := range []struct {
+		name  string
+		delta time.Duration
+		count int
+	}{
+		{"17fps_on_60fps", 58 * time.Millisecond, 200},
+		{"39fps_on_60fps", 25600 * time.Microsecond, 400},
+		{"30fps_on_60fps", 33333 * time.Microsecond, 300},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newFramePacer(60)
+			t0 := time.Now()
+			cur := t0
+			var totalDur time.Duration
+			for i := 0; i < tc.count; i++ {
+				if i > 0 {
+					cur = cur.Add(tc.delta)
+				}
+				totalDur += p.nextDuration(cur)
+			}
+			wallElapsed := cur.Sub(t0) + p.nominalDur
+			diff := wallElapsed - totalDur
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > 50*time.Millisecond {
+				t.Fatalf("%s: RTP timeline drifted %v vs wall clock (wall=%v, rtp=%v)", tc.name, diff, wallElapsed, totalDur)
+			}
+		})
 	}
 }
 
@@ -432,5 +471,426 @@ func TestMultiSliceFrameMergedIntoSingleAU(t *testing.T) {
 	gotFrames := int(st["tv1"]["framesSent"].(float64))
 	if gotFrames != 2 {
 		t.Fatalf("7 slices across 2 frames produced framesSent=%d, want exact 2", gotFrames)
+	}
+}
+
+func TestIngestGenResetsCachedSpsPpsIdrAndCachesLargeIdr(t *testing.T) {
+	eng, err := newEngine(0, 0, 120, "")
+	if err != nil {
+		t.Fatalf("newEngine failed: %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ingest/video/", eng.handleVideoIngest)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	sc := []byte{0x00, 0x00, 0x00, 0x01}
+	sps1 := append(append([]byte{}, sc...), 0x67, 0x42, 0xe0, 0x1f)
+	pps1 := append(append([]byte{}, sc...), 0x68, 0xce, 0x38, 0x80)
+	// Build a 700 KB IDR (> old 512 KB cap, <= new 2 MB cap)
+	largeIdr := make([]byte, 700*1024)
+	copy(largeIdr, sc)
+	largeIdr[4] = 0x65
+	largeIdr[5] = 0x88
+	var stream1 bytes.Buffer
+	stream1.Write(sps1)
+	stream1.Write(pps1)
+	stream1.Write(largeIdr)
+
+	resp, err := http.Post(ts.URL+"/ingest/video/tv1?fps=60", "application/octet-stream", &stream1)
+	if err != nil {
+		t.Fatalf("ingest 1 failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	ch, _ := eng.getOrCreateVideoChannel("tv1")
+	ch.mu.RLock()
+	idrLen1 := len(ch.lastIDR)
+	spsLen1 := len(ch.sps)
+	ppsLen1 := len(ch.pps)
+	ch.mu.RUnlock()
+	if spsLen1 == 0 || ppsLen1 == 0 || idrLen1 < 700*1024 {
+		t.Fatalf("expected large IDR (>512KB) & SPS/PPS cached, got sps=%d pps=%d idr=%d", spsLen1, ppsLen1, idrLen1)
+	}
+
+	// Start ingest generation 2 with empty body -> must immediately wipe stale SPS/PPS/IDR from gen 1 (R3-12)
+	resp2, err := http.Post(ts.URL+"/ingest/video/tv1?fps=60", "application/octet-stream", bytes.NewReader(nil))
+	if err != nil {
+		t.Fatalf("ingest 2 failed: %v", err)
+	}
+	_ = resp2.Body.Close()
+
+	ch.mu.RLock()
+	idrLen2 := len(ch.lastIDR)
+	spsLen2 := len(ch.sps)
+	ppsLen2 := len(ch.pps)
+	ch.mu.RUnlock()
+	if spsLen2 != 0 || ppsLen2 != 0 || idrLen2 != 0 {
+		t.Fatalf("new ingest generation leaked stale headers: sps=%d pps=%d idr=%d", spsLen2, ppsLen2, idrLen2)
+	}
+}
+
+func TestViewerNotifySequencedAndSkipsSuperseded(t *testing.T) {
+	var mu sync.Mutex
+	var events []string
+	notifySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		events = append(events, r.URL.RequestURI())
+		mu.Unlock()
+		w.WriteHeader(200)
+	}))
+	defer notifySrv.Close()
+
+	eng, err := newEngine(0, 0, 120, notifySrv.URL)
+	if err != nil {
+		t.Fatalf("newEngine failed: %v", err)
+	}
+	ch, err := eng.getOrCreateVideoChannel("tv1")
+	if err != nil {
+		t.Fatalf("getOrCreateVideoChannel: %v", err)
+	}
+
+	// Simulate rapid join (seq 1) -> leave (seq 2) -> join (seq 3); stale seq 2 delivered after seq 3 must be skipped
+	ch.latestNotifySeq.Store(3)
+	eng.notifyViewerEvent(ch, "viewer-leave", 0, 0, 2)
+	eng.notifyViewerEvent(ch, "viewer-join", 1, 0, 3)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 1 || events[0] != "/internal/viewer-join/tv1?count=1&seq=3" {
+		t.Fatalf("unexpected notify events: %v", events)
+	}
+}
+
+func TestRtpIngestH264ImmediateFlushOnMarker(t *testing.T) {
+	eng, err := newEngine(0, 0, 100, "")
+	if err != nil {
+		t.Fatalf("newEngine failed: %v", err)
+	}
+	defer eng.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/internal/ingest-rtp/", eng.handleRtpIngestSetup)
+	mux.HandleFunc("/internal/stats", eng.handleStats)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/internal/ingest-rtp/tv1?fps=60&codec=h264", "application/json", nil)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("setup rtp ingest failed: err=%v resp=%v", err, resp)
+	}
+	var setup struct {
+		OK    bool   `json:"ok"`
+		Port  int    `json:"port"`
+		Codec string `json:"codec"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&setup)
+	_ = resp.Body.Close()
+	if !setup.OK || setup.Port <= 0 || setup.Codec != "h264" {
+		t.Fatalf("unexpected setup response: %+v", setup)
+	}
+
+	udp, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: setup.Port})
+	if err != nil {
+		t.Fatalf("DialUDP failed: %v", err)
+	}
+	defer udp.Close()
+
+	// Send ONLY 1 frame (SPS + PPS + 2-part FU-A IDR) with Marker=true -> MUST flush immediately with ZERO next frame!
+	sendPkt := func(seq uint16, marker bool, payload []byte) {
+		raw, err := (&rtp.Packet{
+			Header: rtp.Header{
+				Version:        2,
+				PayloadType:    96,
+				SequenceNumber: seq,
+				Timestamp:      90000,
+				SSRC:           0x11223344,
+				Marker:         marker,
+			},
+			Payload: payload,
+		}).Marshal()
+		if err != nil {
+			t.Fatalf("marshal rtp: %v", err)
+		}
+		_, _ = udp.Write(raw)
+	}
+	sendPkt(1, false, []byte{0x67, 0x42, 0xe0, 0x1f})             // SPS
+	sendPkt(2, false, []byte{0x68, 0xce, 0x38, 0x80})             // PPS
+	sendPkt(3, false, []byte{0x7c, 0x85, 0x88, 0x84, 0x21})       // FU-A start (IDR=5)
+	sendPkt(4, true, []byte{0x7c, 0x45, 0xaa, 0xbb, 0xcc, 0xdd})  // FU-A end + Marker=1
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		stResp, err := http.Get(ts.URL + "/internal/stats")
+		if err == nil {
+			var st map[string]map[string]any
+			_ = json.NewDecoder(stResp.Body).Decode(&st)
+			_ = stResp.Body.Close()
+			if tv1, ok := st["tv1"]; ok && int(tv1["framesSent"].(float64)) == 1 {
+				return
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected immediate framesSent=1 after Marker=1 without sending frame 2")
+}
+
+func TestRtpIngestH265ImmediateFlushAndCodecCheck(t *testing.T) {
+	eng, err := newEngine(0, 0, 100, "")
+	if err != nil {
+		t.Fatalf("newEngine failed: %v", err)
+	}
+	defer eng.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/internal/ingest-rtp/", eng.handleRtpIngestSetup)
+	mux.HandleFunc("/internal/stats", eng.handleStats)
+	mux.HandleFunc("/", eng.handleWhep)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/internal/ingest-rtp/tv2?fps=60&codec=hevc", "application/json", nil)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("setup hevc rtp ingest failed: err=%v resp=%v", err, resp)
+	}
+	var setup struct {
+		Port  int    `json:"port"`
+		Codec string `json:"codec"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&setup)
+	_ = resp.Body.Close()
+	if setup.Codec != "h265" || setup.Port <= 0 {
+		t.Fatalf("expected h265 setup, got %+v", setup)
+	}
+
+	udp, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: setup.Port})
+	if err != nil {
+		t.Fatalf("DialUDP failed: %v", err)
+	}
+	defer udp.Close()
+
+	sendPkt := func(seq uint16, marker bool, payload []byte) {
+		raw, _ := (&rtp.Packet{
+			Header: rtp.Header{
+				Version:        2,
+				PayloadType:    96,
+				SequenceNumber: seq,
+				Timestamp:      180000,
+				SSRC:           0x55667788,
+				Marker:         marker,
+			},
+			Payload: payload,
+		}).Marshal()
+		_, _ = udp.Write(raw)
+	}
+	// HEVC NAL types: VPS=32 (0x40,0x01), SPS=33 (0x42,0x01), PPS=34 (0x44,0x01), FU(49 -> 0x62,0x01) carrying IDR_W_RADL(19)
+	sendPkt(1, false, []byte{0x40, 0x01, 0x0c, 0x01})
+	sendPkt(2, false, []byte{0x42, 0x01, 0x01, 0x60})
+	sendPkt(3, false, []byte{0x44, 0x01, 0xc1, 0x73})
+	sendPkt(4, false, []byte{0x62, 0x01, 0x80 | 19, 0x11, 0x22}) // FU start (type 19)
+	sendPkt(5, true, []byte{0x62, 0x01, 0x40 | 19, 0x33, 0x44})  // FU end + M=1
+
+	deadline := time.Now().Add(1 * time.Second)
+	gotFrame := false
+	for time.Now().Before(deadline) {
+		stResp, err := http.Get(ts.URL + "/internal/stats")
+		if err == nil {
+			var st map[string]map[string]any
+			_ = json.NewDecoder(stResp.Body).Decode(&st)
+			_ = stResp.Body.Close()
+			if tv2, ok := st["tv2"]; ok && int(tv2["framesSent"].(float64)) == 1 && tv2["codec"] == "h265" {
+				gotFrame = true
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !gotFrame {
+		t.Fatalf("expected immediate HEVC framesSent=1 and codec=h265")
+	}
+
+	// Verify H.264-only WHEP offer receives 415 + X-Codec-Mismatch: h265
+	h264Offer := "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\n"
+	wResp, err := http.Post(ts.URL+"/tv2/whep", "application/sdp", bytes.NewBufferString(h264Offer))
+	if err != nil {
+		t.Fatalf("POST /tv2/whep failed: %v", err)
+	}
+	_ = wResp.Body.Close()
+	if wResp.StatusCode != http.StatusUnsupportedMediaType || wResp.Header.Get("X-Codec-Mismatch") != "h265" {
+		t.Fatalf("expected 415 + X-Codec-Mismatch=h265, got status=%d hdr=%q", wResp.StatusCode, wResp.Header.Get("X-Codec-Mismatch"))
+	}
+}
+
+func TestBroadcastVideoSampleOverflowClearsGotIdr(t *testing.T) {
+	ch, _ := newVideoChannel("tv1")
+	sink := &viewerSink{
+		videoCh: make(chan media.Sample, 2),
+		done:    make(chan struct{}),
+	}
+	// Pre-DTLS viewer (connected=false) must NOT receive frames or poison gotIdr before PeerConnectionStateConnected!
+	ch.mu.Lock()
+	pc, _ := webrtc.NewPeerConnection(webrtc.Configuration{})
+	defer pc.Close()
+	sink.pc = pc
+	ch.viewers[pc] = sink
+	ch.mu.Unlock()
+
+	ch.broadcastVideoSample([]byte{0x00, 0x00, 0x00, 0x01, 0x65}, 16*time.Millisecond, true)
+	if sink.gotIdr.Load() || len(sink.videoCh) != 0 {
+		t.Fatalf("pre-connected sink must NOT poison gotIdr before DTLS connects")
+	}
+
+	sink.connected.Store(true)
+	sink.gotIdr.Store(true)
+
+	// Fill queue with 2 P-frames
+	ch.broadcastVideoSample([]byte{0x00, 0x00, 0x00, 0x01, 0x41}, 16*time.Millisecond, false)
+	ch.broadcastVideoSample([]byte{0x00, 0x00, 0x00, 0x01, 0x41}, 16*time.Millisecond, false)
+	if len(sink.videoCh) != 2 || !sink.gotIdr.Load() {
+		t.Fatalf("expected full queue with gotIdr=true")
+	}
+
+	// 3rd P-frame overflows -> must flush queue & clear gotIdr so broken mid-GOP P-frames are NOT sent (R3-06)
+	ch.broadcastVideoSample([]byte{0x00, 0x00, 0x00, 0x01, 0x41}, 16*time.Millisecond, false)
+	if sink.gotIdr.Load() || len(sink.videoCh) != 0 {
+		t.Fatalf("overflow P-frame must flush queue & clear gotIdr, got gotIdr=%v len=%d", sink.gotIdr.Load(), len(sink.videoCh))
+	}
+
+	// Subsequent P-frame must be dropped while waiting for IDR
+	ch.broadcastVideoSample([]byte{0x00, 0x00, 0x00, 0x01, 0x41}, 16*time.Millisecond, false)
+	if len(sink.videoCh) != 0 {
+		t.Fatalf("orphan P-frame must be skipped while gotIdr=false")
+	}
+
+	// Fresh IDR re-locks gotIdr=true cleanly
+	ch.broadcastVideoSample([]byte{0x00, 0x00, 0x00, 0x01, 0x65}, 16*time.Millisecond, true)
+	if !sink.gotIdr.Load() || len(sink.videoCh) != 1 {
+		t.Fatalf("fresh IDR must restore gotIdr=true and enqueue frame, got gotIdr=%v len=%d", sink.gotIdr.Load(), len(sink.videoCh))
+	}
+	_ = fmt.Sprintf("verified")
+}
+
+func TestChannelDeleteRemovesDeletedScreen(t *testing.T) {
+	eng, err := newEngine(0, 0, 100, "")
+	if err != nil {
+		t.Fatalf("newEngine failed: %v", err)
+	}
+	defer eng.Close()
+	_, _ = eng.getOrCreateVideoChannel("tv9")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/internal/channel/", eng.handleChannelDelete)
+	mux.HandleFunc("/internal/stats", eng.handleStats)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodDelete, ts.URL+"/internal/channel/tv9", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("DELETE /internal/channel/tv9 failed: err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+
+	stResp, _ := http.Get(ts.URL + "/internal/stats")
+	var st map[string]any
+	_ = json.NewDecoder(stResp.Body).Decode(&st)
+	_ = stResp.Body.Close()
+	if _, exists := st["tv9"]; exists {
+		t.Fatalf("tv9 still present in /internal/stats after channel delete")
+	}
+}
+
+func TestBroadcastTapOverflowResyncsOnIdr(t *testing.T) {
+	ch, _ := newVideoChannel("tv1")
+	ts := &tapSink{ch: make(chan []byte, 2)}
+	ts.gotIdr.Store(true)
+	ch.mu.Lock()
+	ch.taps[ts] = struct{}{}
+	ch.mu.Unlock()
+
+	ch.broadcastTap([]byte{0x00, 0x00, 0x00, 0x01, 0x41}, false)
+	ch.broadcastTap([]byte{0x00, 0x00, 0x00, 0x01, 0x41}, false)
+	if len(ts.ch) != 2 || !ts.gotIdr.Load() {
+		t.Fatalf("expected full tap queue with gotIdr=true")
+	}
+
+	ch.broadcastTap([]byte{0x00, 0x00, 0x00, 0x01, 0x41}, false)
+	if ts.gotIdr.Load() || len(ts.ch) != 0 {
+		t.Fatalf("expected tap overflow to clear gotIdr and flush queue, got gotIdr=%v len=%d", ts.gotIdr.Load(), len(ts.ch))
+	}
+
+	ch.broadcastTap([]byte{0x00, 0x00, 0x00, 0x01, 0x41}, false)
+	if len(ts.ch) != 0 {
+		t.Fatalf("expected orphan P-frame to be skipped while tap awaits IDR")
+	}
+
+	ch.broadcastTap([]byte{0x00, 0x00, 0x00, 0x01, 0x65}, true)
+	if !ts.gotIdr.Load() || len(ts.ch) != 1 {
+		t.Fatalf("expected fresh IDR to re-lock tap sink, got gotIdr=%v len=%d", ts.gotIdr.Load(), len(ts.ch))
+	}
+}
+
+func TestExternalWhepTracksExtWebRtc(t *testing.T) {
+	var events []string
+	var evMu sync.Mutex
+	notifySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evMu.Lock()
+		events = append(events, r.URL.RequestURI())
+		evMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer notifySrv.Close()
+
+	eng, err := newEngine(0, 0, 120, notifySrv.URL)
+	if err != nil {
+		t.Fatalf("newEngine failed: %v", err)
+	}
+	defer eng.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/internal/stats", eng.handleStats)
+	mux.HandleFunc("/", eng.handleWhep)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	clientPc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("client NewPeerConnection failed: %v", err)
+	}
+	defer clientPc.Close()
+	_, _ = clientPc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+	offer, err := clientPc.CreateOffer(nil)
+	if err != nil {
+		t.Fatalf("CreateOffer failed: %v", err)
+	}
+	_ = clientPc.SetLocalDescription(offer)
+
+	resp, err := http.Post(ts.URL+"/tv1/whep?external=1&stun=0", "application/sdp", bytes.NewBufferString(offer.SDP))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST external whep failed: err=%v resp=%v", err, resp)
+	}
+	loc := resp.Header.Get("Location")
+	_ = resp.Body.Close()
+
+	stResp, _ := http.Get(ts.URL + "/internal/stats")
+	var st map[string]map[string]any
+	_ = json.NewDecoder(stResp.Body).Decode(&st)
+	_ = stResp.Body.Close()
+	if int(st["tv1"]["extWebrtc"].(float64)) != 1 {
+		t.Fatalf("expected extWebrtc=1, got %v", st["tv1"]["extWebrtc"])
+	}
+
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+loc, nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil || delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE whep failed: err=%v resp=%v", err, delResp)
+	}
+	_ = delResp.Body.Close()
+
+	time.Sleep(100 * time.Millisecond)
+	evMu.Lock()
+	defer evMu.Unlock()
+	if len(events) < 2 || !strings.Contains(events[0], "&ext=1") || !strings.Contains(events[len(events)-1], "&ext=0") {
+		t.Fatalf("expected sequenced external viewer callbacks with &ext=1 and &ext=0, got %v", events)
 	}
 }

@@ -31,7 +31,7 @@
       "windowProcess": "",
       "audioVolume": 100,
       "audioMuted": false,
-      "standby": true
+      "standby": false
     },
     {
       "id": "tv2",
@@ -49,7 +49,7 @@
       "windowProcess": "",
       "audioVolume": 100,
       "audioMuted": false,
-      "standby": true
+      "standby": false
     },
     {
       "id": "tv3",
@@ -67,7 +67,7 @@
       "windowProcess": "",
       "audioVolume": 100,
       "audioMuted": false,
-      "standby": true
+      "standby": false
     },
     {
       "id": "tv4",
@@ -98,7 +98,7 @@
     "fps": 60,
     "bitrateKbps": 6000,
     "allowControl": false,
-    "audioMode": "system",
+    "audioMode": "display",
     "id": "mirror",
     "sourceType": "display",
     "windowHwnd": "",

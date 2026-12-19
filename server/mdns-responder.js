@@ -167,6 +167,15 @@ class MdnsResponder {
     return getLanAddresses().filter((a) => !a.isVirtual);
   }
 
+  setSoftApIp(ip) {
+    const clean = typeof ip === 'string' && ip.trim() ? ip.trim() : '192.168.137.1';
+    if (this.softApIp === clean) return;
+    this.softApIp = clean;
+    if (this.running) {
+      this._syncInterfaces();
+    }
+  }
+
   _pickIpForPeer(remoteIp) {
     const addrs = this.cachedAddrs.length > 0 ? this.cachedAddrs : this._getRealAddrs();
     if (addrs.length === 0) return '127.0.0.1';

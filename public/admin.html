@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>LAN Extend — Control</title>
-  <link rel="stylesheet" href="/admin.css?v=8">
+  <link rel="stylesheet" href="/admin.css?v=10">
 </head>
 <body>
   <!-- Studio Top Header -->
@@ -88,6 +88,7 @@
           <button id="btn-event-mode" class="btn sm ghost" title="เปิดโหมดงานอีเวนต์คนเยอะ: คงความชัด 1080p60 + VBR ประหยัดเน็ตมาก ลดอาการกระตุกและหน่วง">โหมดอีเวนต์ (1080p60 ประหยัดเน็ต)</button>
           <button id="btn-mode-extend" class="btn sm ghost">โหมด Extend + Duplicate</button>
           <button id="btn-mode-dup" class="btn sm ghost">โหมด Duplicate ล้วน (0 จอเสมือน)</button>
+          <button id="btn-mode-windows" class="btn sm ghost" title="โหมด Windows: แยกอิสระจากจอเสมือน — หน้าต่างโปรแกรมที่เปิดอยู่ทุกหน้าต่างจะขึ้นบนหน้าเว็บ TV ให้เลือกเปิดดูได้ทันที (1 หน้าต่าง = 1 จอแยก)">โหมด Windows</button>
         </div>
       </div>
 
@@ -214,12 +215,14 @@
           <div id="tunnel-qr-mini" style="background:#fff;padding:4px;border-radius:6px;line-height:0;"></div>
           <div>
             <div style="font-size:13px;font-weight:600;color:#86efac;">Online Backup (Cloudflare Tunnel) กำลังทำงาน</div>
-            <div class="mono" style="font-size:13px;margin-top:3px;" id="tunnel-url-live">กำลังสร้างลิงก์...</div>
+            <div class="mono" style="font-size:14px;font-weight:700;color:#fde047;margin-top:3px;" id="tunnel-short-live">กำลังสร้าง Shortlink...</div>
+            <div class="mono muted" style="font-size:11.5px;margin-top:2px;" id="tunnel-url-live">กำลังสร้างลิงก์...</div>
             <div class="muted" style="font-size:12px;margin-top:2px;">รหัส PIN เข้าดู: <strong class="mono" style="color:#fafafa;font-size:13px;" id="tunnel-pin-live">----</strong> · หน้า Admin ถูกล็อกเฉพาะเครื่องหลัก/LAN เท่านั้น</div>
           </div>
         </div>
         <div class="btn-row">
-          <button class="btn sm ghost" id="btn-tunnel-copy-live">คัดลอกลิงก์ Online</button>
+          <button class="btn sm primary" id="btn-tunnel-copy-short-live">คัดลอก Shortlink</button>
+          <button class="btn sm ghost" id="btn-tunnel-copy-live">คัดลอกลิงก์เต็ม</button>
           <button class="btn sm ghost" id="btn-tunnel-regen-live">สุ่ม PIN ใหม่</button>
           <button class="btn sm danger-ghost" id="btn-tunnel-stop-live">ปิด Tunnel</button>
         </div>
@@ -335,7 +338,7 @@
             </div>
             <div class="field-row">
               <span class="field-label">Bitrate (kbps)</span>
-              <input class="input mono" type="number" id="dup-br" min="1500" max="40000" step="500" value="6000">
+              <input class="input mono" type="number" id="dup-br" min="500" max="50000" step="500" value="6000">
             </div>
           </div>
           <div class="card-actions" style="margin-top:10px;">
@@ -345,7 +348,25 @@
         </div>
       </article>
 
-      <!-- Extend Multi-Screen Section (Hidden cleanly in Duplicate-Only Mode) -->
+      <!-- Windows Mode Section (Independent of VDD — Each Open App Window = 1 Independent TV Channel) -->
+      <div id="windows-section" class="hidden">
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <div>
+              <h2 class="section-title" style="font-size:14px;margin:0;">Windows Mode — หน้าต่างโปรแกรมที่เปิดอยู่ (1 หน้าต่าง = 1 จอแยก · ไม่ยุ่งกับจอเสมือน)</h2>
+              <p class="muted" style="font-size:12px;margin-top:3px;">หน้าต่างทั้งหมดด้านล่างจะขึ้นบนหน้าเว็บ TV อัตโนมัติเพื่อให้เลือกเปิดดูได้ทันที · วางซ้อนด้านหลังได้ แต่อย่ากดพับ (Minimize)</p>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <button id="btn-winmode-browser" class="btn ghost" title="เปิดหน้าต่าง Browser แยกโปรไฟล์ใหม่เพื่อให้เสียงแยกอิสระ 100%">เปิด Browser แยกเสียงใหม่</button>
+            <button id="btn-winmode-refresh" class="btn primary">รีเฟรชหน้าต่าง</button>
+          </div>
+        </div>
+
+        <div id="window-channels-grid" class="screens-grid"></div>
+      </div>
+
+      <!-- Extend Multi-Screen Section (Hidden cleanly in Duplicate-Only and Windows Mode) -->
       <div id="extend-section">
         <div class="toolbar">
           <div class="toolbar-left">
@@ -461,6 +482,17 @@
 
             <div class="setting-row">
               <div>
+                <div class="setting-label">รูปแบบการบีบอัดวิดีโอ (Video Codec)</div>
+                <div class="setting-hint">H.264 รองรับ TV/เบราว์เซอร์ทุกรุ่น 100% · HEVC (H.265) คมชัดกว่า ~40–50% บน Hotspot (ต้องใช้เบราว์เซอร์รุ่นใหม่ที่รองรับ WebRTC H.265)</div>
+              </div>
+              <select id="sel-video-codec" class="input select-sm">
+                <option value="h264">H.264 (มาตรฐานสากล · แนะนำสำหรับ Smart TV)</option>
+                <option value="hevc">HEVC / H.265 (คมชัดสูงบน Hotspot · Chrome 136+/Edge/Safari)</option>
+              </select>
+            </div>
+
+            <div class="setting-row">
+              <div>
                 <div class="setting-label">โปรไฟล์ H.264</div>
                 <div class="setting-hint">High Profile คมชัดกว่าเดิม 25-35% ที่บิตเรตเท่าเดิม (แนะนำสำหรับ Android TV / Google TV / มือถือ / คอม)</div>
               </div>
@@ -556,12 +588,37 @@
                 </div>
               </div>
 
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">ลองเชื่อม WebRTC P2P (Free STUN) ก่อนสลับ Tunnel MSE</div>
+                  <div class="setting-hint">ใช้ Public STUN ฟรี (ไม่ต้องสมัคร/ไม่ผูกบัตร) หากเน็ตเปิดจะได้หน่วงต่ำ ~150ms และสลับลง Tunnel MSE อัตโนมัติหากติดไฟร์วอลล์</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="chk-tunnel-stun" checked><span></span></label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">จำกัดผู้ชมออนไลน์ &amp; เพดานบิตเรตฝั่ง Tunnel (กันเน็ตอัปโหลดเต็ม)</div>
+                  <div class="setting-hint">บีบเฉพาะจอที่มีผู้ชมออนไลน์เท่านั้น — ทีวีในวง LAN ยังวิ่งเต็มสปีด 60fps เหมือนเดิม</div>
+                </div>
+                <div class="btn-row" style="gap:8px;align-items:center;">
+                  <label style="font-size:12px;color:#a1a1aa;">สูงสุด <input id="inp-tunnel-max-viewers" type="number" min="1" max="30" value="6" style="width:54px;margin-left:4px;"> เครื่อง</label>
+                  <label style="font-size:12px;color:#a1a1aa;">เพดาน <input id="inp-tunnel-max-bitrate" type="number" min="800" max="8000" step="200" value="2400" style="width:76px;margin-left:4px;"> kbps</label>
+                  <button id="btn-tunnel-save-cfg" class="btn sm ghost">บันทึก</button>
+                </div>
+              </div>
+
               <div id="tunnel-qr-box" class="hidden" style="display:flex;align-items:center;gap:14px;padding-top:10px;">
                 <div id="tunnel-qr-svg" style="background:#fff;padding:6px;border-radius:8px;line-height:0;"></div>
                 <div style="flex:1;min-width:0;">
-                  <div style="font-size:12px;color:#a1a1aa;">สแกน QR ด้วยมือถือ หรือเปิดลิงก์นี้บน TV Browser:</div>
-                  <div class="mono" id="tunnel-url-text" style="font-size:13px;word-break:break-all;margin:6px 0;">-</div>
-                  <button id="btn-tunnel-copy" class="btn sm ghost">คัดลอกลิงก์</button>
+                  <div style="font-size:12px;color:#a1a1aa;">Shortlink พิมพ์ง่ายบนรีโมท TV (ยังต้องใส่รหัส PIN):</div>
+                  <div class="mono" id="tunnel-short-text" style="font-size:15px;font-weight:700;color:#fde047;word-break:break-all;margin:4px 0;">กำลังสร้าง Shortlink...</div>
+                  <div class="mono muted" id="tunnel-url-text" style="font-size:11.5px;word-break:break-all;margin:4px 0 8px;">-</div>
+                  <div class="btn-row">
+                    <button id="btn-tunnel-copy-short" class="btn sm primary">คัดลอก Shortlink</button>
+                    <button id="btn-tunnel-copy" class="btn sm ghost">คัดลอกลิงก์เต็ม</button>
+                    <button id="btn-tunnel-regen-short" class="btn sm ghost">สร้าง Shortlink ใหม่</button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -720,6 +777,6 @@
 
   <div id="toast" class="toast hidden"></div>
   <script src="/qr.js?v=1"></script>
-  <script src="/admin.js?v=19"></script>
+  <script src="/admin.js?v=23"></script>
 </body>
 </html>

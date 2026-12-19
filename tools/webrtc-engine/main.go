@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/pion/interceptor"
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
@@ -145,9 +146,10 @@ func (p *PacketPacerInterceptor) BindLocalStream(info *interceptor.StreamInfo, w
 			mu.Lock()
 			if header.Timestamp == lastTS {
 				burstPkts++
-				// Yield 250us every 4 large packets within the same frame to prevent Wi-Fi AP tail-drops
-				if burstPkts%4 == 0 && burstPkts <= 80 {
-					sleepDur = 250 * time.Microsecond
+				// With timeBeginPeriod(1) active, yield 1ms every 16 large packets (max 3 yields = <=3ms/frame, R3-06)
+				// Smooths huge IDR bursts for Wi-Fi APs without ever stalling WriteSample or overflowing videoCh.
+				if burstPkts%16 == 0 && burstPkts <= 48 {
+					sleepDur = time.Millisecond
 				}
 			} else {
 				lastTS = header.Timestamp
@@ -187,7 +189,7 @@ func newFramePacer(fps float64) *framePacer {
 	return &framePacer{
 		nominalDur:    nominal,
 		idleThreshold: idleThr,
-		maxClampDur:   250 * time.Millisecond,
+		maxClampDur:   100 * time.Millisecond,
 	}
 }
 
@@ -202,8 +204,13 @@ func (p *framePacer) nextDuration(now time.Time) time.Duration {
 	p.lastEmit = now
 
 	drift := now.Sub(p.virtualNow)
+	catchupThr := 2 * p.nominalDur
+	if catchupThr < 30*time.Millisecond {
+		catchupThr = 30 * time.Millisecond
+	}
 
-	if elapsed >= p.idleThreshold || drift >= 150*time.Millisecond {
+	// True idle pause (e.g. static screen >= idleThreshold): clamp single RTP jump and re-anchor cleanly.
+	if elapsed >= p.idleThreshold {
 		dur := elapsed
 		if dur < p.nominalDur {
 			dur = p.nominalDur
@@ -211,8 +218,26 @@ func (p *framePacer) nextDuration(now time.Time) time.Duration {
 		if dur > p.maxClampDur {
 			dur = p.maxClampDur
 		}
-		// Re-anchor virtualNow to wall clock so sustained drift does not stay pinned >= 150ms forever
 		p.virtualNow = now.Add(p.nominalDur)
+		return dur
+	}
+
+	// Sustained slower-than-nominal capture (e.g. 17fps or 39fps on a 60fps channel):
+	// advance RTP timeline by actual wall-clock catch-up WITHOUT discarding accumulated drift,
+	// keeping Video RTP clock locked 1:1 with Audio RTP clock so browser jitterBufferDelay never explodes!
+	if drift >= catchupThr {
+		dur := drift + p.nominalDur
+		if dur < p.nominalDur {
+			dur = p.nominalDur
+		}
+		if dur > p.maxClampDur {
+			dur = p.maxClampDur
+		}
+		p.virtualNow = p.virtualNow.Add(dur)
+		// Only re-anchor if we somehow fell massively behind (>500ms stall)
+		if now.Sub(p.virtualNow) > 500*time.Millisecond {
+			p.virtualNow = now.Add(p.nominalDur)
+		}
 		return dur
 	}
 
@@ -226,14 +251,22 @@ func (p *framePacer) nextDuration(now time.Time) time.Duration {
 
 // ===== Per-Peer Isolated Sink (prevents one slow ICE-TCP viewer from blocking all viewers & FFmpeg ingest!) =====
 type viewerSink struct {
-	pc         *webrtc.PeerConnection
-	videoTrack *webrtc.TrackLocalStaticSample
-	audioTrack *webrtc.TrackLocalStaticSample
-	videoCh    chan media.Sample
-	audioCh    chan media.Sample
-	gotIdr     atomic.Bool
-	done       chan struct{}
-	closeOnce  sync.Once
+	pc           *webrtc.PeerConnection
+	videoTrack   *webrtc.TrackLocalStaticSample
+	audioTrack   *webrtc.TrackLocalStaticSample
+	videoCh      chan media.Sample
+	audioCh      chan media.Sample
+	isExternal   bool
+	connected    atomic.Bool // Becomes true only once DTLS/SRTP is ready so pre-handshake frames never poison gotIdr!
+	gotIdr       atomic.Bool
+	lastPliSeed  atomic.Int64
+	done         chan struct{}
+	closeOnce    sync.Once
+}
+
+type tapSink struct {
+	ch     chan []byte
+	gotIdr atomic.Bool
 }
 
 func (v *viewerSink) stop() {
@@ -272,10 +305,17 @@ func (v *viewerSink) startWriters() {
 // ===== Stream Channel State =====
 type StreamChannel struct {
 	mu              sync.RWMutex
+	notifyMu        sync.Mutex
 	id              string
 	isAudio         bool
+	codec           string // "h264" (default) or "h265"
 	videoIngestGen  atomic.Uint64
 	audioIngestGen  atomic.Uint64
+	notifySeq       uint64
+	latestNotifySeq atomic.Uint64
+	rtpConn         *net.UDPConn
+	rtpPort         int
+	vps             []byte
 	sps             []byte
 	pps             []byte
 	lastIDR         []byte
@@ -284,8 +324,9 @@ type StreamChannel struct {
 	oggHeadPage     []byte
 	oggTagsPage     []byte
 	viewers         map[*webrtc.PeerConnection]*viewerSink
-	taps            map[chan []byte]struct{}
+	taps            map[*tapSink]struct{}
 	audioTaps       map[chan []byte]struct{}
+	hadExternal     atomic.Bool
 	lastVideoAt     time.Time
 	videoFramesSent uint64
 	videoBytesSent  uint64
@@ -294,15 +335,30 @@ type StreamChannel struct {
 	liveKbps        int
 	lastAudioAt     time.Time
 	audioPktsSent   uint64
+	pliCount        atomic.Uint64
+	nackCount       atomic.Uint64
+	lossPctX100     atomic.Uint32
+	lastRtcpAlertMs atomic.Int64
 }
 
 func newVideoChannel(id string) (*StreamChannel, error) {
 	return &StreamChannel{
 		id:        id,
+		codec:     "h264",
 		viewers:   make(map[*webrtc.PeerConnection]*viewerSink),
-		taps:      make(map[chan []byte]struct{}),
+		taps:      make(map[*tapSink]struct{}),
 		audioTaps: make(map[chan []byte]struct{}),
 	}, nil
+}
+
+func (ch *StreamChannel) getCodec() string {
+	ch.mu.RLock()
+	c := ch.codec
+	ch.mu.RUnlock()
+	if c == "" {
+		return "h264"
+	}
+	return c
 }
 
 func newAudioChannel() (*StreamChannel, error) {
@@ -310,27 +366,47 @@ func newAudioChannel() (*StreamChannel, error) {
 		id:        "audio",
 		isAudio:   true,
 		viewers:   make(map[*webrtc.PeerConnection]*viewerSink),
-		taps:      make(map[chan []byte]struct{}),
+		taps:      make(map[*tapSink]struct{}),
 		audioTaps: make(map[chan []byte]struct{}),
 	}, nil
 }
 
-func (ch *StreamChannel) addViewer(sink *viewerSink) int {
+func (ch *StreamChannel) externalWebRtcCountLocked() int {
+	n := 0
+	for _, s := range ch.viewers {
+		if s.isExternal {
+			n++
+		}
+	}
+	return n
+}
+
+func (ch *StreamChannel) addViewer(sink *viewerSink) (int, int, uint64) {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 	ch.viewers[sink.pc] = sink
-	return len(ch.viewers) + len(ch.taps)
+	if sink.isExternal {
+		ch.hadExternal.Store(true)
+	}
+	ch.notifySeq++
+	seq := ch.notifySeq
+	ch.latestNotifySeq.Store(seq)
+	return len(ch.viewers) + len(ch.taps), ch.externalWebRtcCountLocked(), seq
 }
 
-func (ch *StreamChannel) removeViewer(pc *webrtc.PeerConnection) (int, bool) {
+func (ch *StreamChannel) removeViewer(pc *webrtc.PeerConnection) (int, int, bool, uint64) {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 	sink, existed := ch.viewers[pc]
+	var seq uint64
 	if existed {
 		delete(ch.viewers, pc)
 		sink.stop()
+		ch.notifySeq++
+		seq = ch.notifySeq
+		ch.latestNotifySeq.Store(seq)
 	}
-	return len(ch.viewers) + len(ch.taps), existed
+	return len(ch.viewers) + len(ch.taps), ch.externalWebRtcCountLocked(), existed, seq
 }
 
 func (ch *StreamChannel) viewerCount() int {
@@ -374,24 +450,49 @@ func (ch *StreamChannel) broadcastVideoSample(data []byte, dur time.Duration, is
 	copy(cp, data)
 	sample := media.Sample{Data: cp, Duration: dur}
 	for _, sink := range ch.viewers {
-		if sink.videoCh == nil {
+		if sink.videoCh == nil || !sink.connected.Load() {
 			continue
 		}
 		if isIdr {
-			sink.gotIdr.Store(true)
+			// Fresh keyframe: flush stale frames if queue is full so peer locks onto clean IDR immediately (R3-06)
+			select {
+			case sink.videoCh <- sample:
+				sink.gotIdr.Store(true)
+			default:
+				for {
+					select {
+					case <-sink.videoCh:
+					default:
+						goto drainedIdr
+					}
+				}
+			drainedIdr:
+				select {
+				case sink.videoCh <- sample:
+					sink.gotIdr.Store(true)
+				default:
+					sink.gotIdr.Store(false)
+				}
+			}
+			continue
+		}
+		// Non-keyframe (P-frame): never send orphan P-frames before an IDR or after an overflow drop (R3-06)
+		if !sink.gotIdr.Load() {
+			continue
 		}
 		select {
 		case sink.videoCh <- sample:
 		default:
-			// Drop oldest queued frame for this slow peer only — zero head-of-line blocking for other peers!
-			select {
-			case <-sink.videoCh:
-			default:
+			// Slow peer overflowed: flush queue and clear gotIdr so peer waits cleanly for next IDR instead of decoding broken GOP
+			for {
+				select {
+				case <-sink.videoCh:
+				default:
+					goto drainedP
+				}
 			}
-			select {
-			case sink.videoCh <- sample:
-			default:
-			}
+		drainedP:
+			sink.gotIdr.Store(false)
 		}
 	}
 	ch.mu.RUnlock()
@@ -405,7 +506,7 @@ func (ch *StreamChannel) broadcastAudioSample(data []byte, dur time.Duration) {
 	}
 	sample := media.Sample{Data: data, Duration: dur}
 	for _, sink := range ch.viewers {
-		if sink.audioCh == nil {
+		if sink.audioCh == nil || !sink.connected.Load() {
 			continue
 		}
 		select {
@@ -423,7 +524,7 @@ func (ch *StreamChannel) hasAudioTaps() bool {
 	return n > 0
 }
 
-func (ch *StreamChannel) broadcastTap(data []byte) {
+func (ch *StreamChannel) broadcastTap(data []byte, isIdr bool) {
 	ch.mu.RLock()
 	if len(ch.taps) == 0 {
 		ch.mu.RUnlock()
@@ -431,11 +532,46 @@ func (ch *StreamChannel) broadcastTap(data []byte) {
 	}
 	cp := make([]byte, len(data))
 	copy(cp, data)
-	for tap := range ch.taps {
+	for ts := range ch.taps {
+		if isIdr {
+			// Fresh keyframe: flush stale frames if full so MSE FFmpeg always locks onto a clean IDR (Phase 3)
+			select {
+			case ts.ch <- cp:
+				ts.gotIdr.Store(true)
+			default:
+				for {
+					select {
+					case <-ts.ch:
+					default:
+						goto drainedTapIdr
+					}
+				}
+			drainedTapIdr:
+				select {
+				case ts.ch <- cp:
+					ts.gotIdr.Store(true)
+				default:
+					ts.gotIdr.Store(false)
+				}
+			}
+			continue
+		}
+		// Never feed orphan P-frames into MSE remuxer after a tap queue overflow (prevents green decode crash loop!)
+		if !ts.gotIdr.Load() {
+			continue
+		}
 		select {
-		case tap <- cp:
+		case ts.ch <- cp:
 		default:
-			// Drop if tap consumer is slow — zero backpressure on WebRTC!
+			for {
+				select {
+				case <-ts.ch:
+				default:
+					goto drainedTapP
+				}
+			}
+		drainedTapP:
+			ts.gotIdr.Store(false)
 		}
 	}
 	ch.mu.RUnlock()
@@ -467,12 +603,20 @@ type Engine struct {
 	sessions     map[string]func()
 	sessionSeq   atomic.Uint64
 	api          *webrtc.API
+	extApi       *webrtc.API // Ephemeral UDP/TCP API for external Free Public STUN P2P (isolated from LAN UDPMux)
 	playoutCfg   *PlayoutDelayConfig
 	notifyBase   string
 	httpPort     int
 	mediaPort    int
 	udpConn      *net.UDPConn
 	tcpLn        *net.TCPListener
+}
+
+func defaultPublicStunServers() []webrtc.ICEServer {
+	// 100% free, unlimited public STUN servers — no account, no credit card required!
+	return []webrtc.ICEServer{
+		{URLs: []string{"stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"}},
+	}
 }
 
 func isVirtualIface(name string) bool {
@@ -485,7 +629,7 @@ func isVirtualIface(name string) bool {
 	return false
 }
 
-func newEngine(httpPort, mediaPort, maxPlayoutMs int, notifyBase string) (*Engine, error) {
+func buildMediaAndInterceptors(playoutCfg *PlayoutDelayConfig) (*webrtc.MediaEngine, *interceptor.Registry, error) {
 	me := &webrtc.MediaEngine{}
 	// Register H.264 High, Main, and Constrained Baseline profiles (preference: High -> Main -> Baseline)
 	// so modern Android TV / Chrome / Edge / Safari negotiate CABAC + 8x8 DCT High profile while older TVs fall back cleanly
@@ -507,8 +651,18 @@ func newEngine(httpPort, mediaPort, maxPlayoutMs int, notifyBase string) (*Engin
 			},
 			PayloadType: p.pt,
 		}, webrtc.RTPCodecTypeVideo); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+	}
+	// Register H.265 (HEVC) for opt-in high-efficiency 1080p/1440p streaming on compatible browsers (Phase 1D)
+	if err := me.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:  webrtc.MimeTypeH265,
+			ClockRate: 90000,
+		},
+		PayloadType: 104,
+	}, webrtc.RTPCodecTypeVideo); err != nil {
+		return nil, nil, err
 	}
 	if err := me.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{
@@ -519,7 +673,7 @@ func newEngine(httpPort, mediaPort, maxPlayoutMs int, notifyBase string) (*Engin
 		},
 		PayloadType: 111,
 	}, webrtc.RTPCodecTypeAudio); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Register RTP playout-delay extension so browsers disable their jitter buffer!
@@ -527,14 +681,22 @@ func newEngine(httpPort, mediaPort, maxPlayoutMs int, notifyBase string) (*Engin
 		webrtc.RTPHeaderExtensionCapability{URI: playoutDelayURI},
 		webrtc.RTPCodecTypeVideo,
 	); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	playoutCfg := newPlayoutDelayConfig(maxPlayoutMs)
 	ir := &interceptor.Registry{}
 	ir.Add(&PlayoutDelayFactory{cfg: playoutCfg})
 	ir.Add(&PacketPacerFactory{})
 	if err := webrtc.RegisterDefaultInterceptors(me, ir); err != nil {
+		return nil, nil, err
+	}
+	return me, ir, nil
+}
+
+func newEngine(httpPort, mediaPort, maxPlayoutMs int, notifyBase string) (*Engine, error) {
+	playoutCfg := newPlayoutDelayConfig(maxPlayoutMs)
+	me, ir, err := buildMediaAndInterceptors(playoutCfg)
+	if err != nil {
 		return nil, err
 	}
 
@@ -568,6 +730,27 @@ func newEngine(httpPort, mediaPort, maxPlayoutMs int, notifyBase string) (*Engin
 		webrtc.WithSettingEngine(se),
 	)
 
+	// Separate ephemeral-socket API with its own MediaEngine + InterceptorRegistry for external Free Public STUN P2P peers
+	extMe, extIr, err := buildMediaAndInterceptors(playoutCfg)
+	if err != nil {
+		_ = udpConn.Close()
+		if tcpLn != nil {
+			_ = tcpLn.Close()
+		}
+		return nil, err
+	}
+	extSe := webrtc.SettingEngine{}
+	extSe.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeTCP4})
+	extSe.SetInterfaceFilter(func(ifaceName string) bool {
+		return !isVirtualIface(ifaceName)
+	})
+	extSe.SetICETimeouts(12*time.Second, 25*time.Second, 2*time.Second)
+	extApi := webrtc.NewAPI(
+		webrtc.WithMediaEngine(extMe),
+		webrtc.WithInterceptorRegistry(extIr),
+		webrtc.WithSettingEngine(extSe),
+	)
+
 	audioCh, err := newAudioChannel()
 	if err != nil {
 		_ = udpConn.Close()
@@ -582,6 +765,7 @@ func newEngine(httpPort, mediaPort, maxPlayoutMs int, notifyBase string) (*Engin
 		audioChannel: audioCh,
 		sessions:     make(map[string]func()),
 		api:          api,
+		extApi:       extApi,
 		playoutCfg:   playoutCfg,
 		notifyBase:   strings.TrimRight(notifyBase, "/"),
 		httpPort:     httpPort,
@@ -603,6 +787,17 @@ func (e *Engine) Close() {
 	for _, fn := range cleanups {
 		fn()
 	}
+	e.mu.RLock()
+	for _, ch := range e.channels {
+		ch.mu.Lock()
+		if ch.rtpConn != nil {
+			_ = ch.rtpConn.Close()
+			ch.rtpConn = nil
+			ch.rtpPort = 0
+		}
+		ch.mu.Unlock()
+	}
+	e.mu.RUnlock()
 	if e.udpConn != nil {
 		_ = e.udpConn.Close()
 	}
@@ -638,6 +833,23 @@ func (e *Engine) notifyNode(path string) {
 	resp, err := http.DefaultClient.Do(req)
 	if err == nil && resp != nil {
 		_ = resp.Body.Close()
+	}
+}
+
+// Serialized & sequenced per-channel viewer notifications (eliminates async viewer-leave racing past viewer-join, R3-03)
+func (e *Engine) notifyViewerEvent(ch *StreamChannel, event string, count int, extCount int, seq uint64) {
+	if e.notifyBase == "" || ch == nil {
+		return
+	}
+	ch.notifyMu.Lock()
+	defer ch.notifyMu.Unlock()
+	if seq < ch.latestNotifySeq.Load() {
+		return
+	}
+	if ch.hadExternal.Load() {
+		e.notifyNode(fmt.Sprintf("/internal/%s/%s?count=%d&seq=%d&ext=%d", event, ch.id, count, seq, extCount))
+	} else {
+		e.notifyNode(fmt.Sprintf("/internal/%s/%s?count=%d&seq=%d", event, ch.id, count, seq))
 	}
 }
 
@@ -734,6 +946,20 @@ func (e *Engine) handleVideoIngest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	gen := ch.videoIngestGen.Add(1)
+	// Clear cached VPS/SPS/PPS/IDR immediately on ingest generation rollover so resolution/profile changes never serve stale headers (R3-12)
+	ch.mu.Lock()
+	if ch.rtpConn != nil {
+		_ = ch.rtpConn.Close()
+		ch.rtpConn = nil
+		ch.rtpPort = 0
+	}
+	ch.codec = "h264"
+	ch.vps = nil
+	ch.sps = nil
+	ch.pps = nil
+	ch.lastIDR = nil
+	ch.lastIDRAt = time.Time{}
+	ch.mu.Unlock()
 
 	fps := 60.0
 	if rawFps := strings.TrimSpace(r.URL.Query().Get("fps")); rawFps != "" {
@@ -765,14 +991,14 @@ func (e *Engine) handleVideoIngest(w http.ResponseWriter, r *http.Request) {
 		isIdr := hasIdrNal(au)
 
 		ch.broadcastVideoSample(au, dur, isIdr)
-		ch.broadcastTap(au)
+		ch.broadcastTap(au, isIdr)
 
 		ch.mu.Lock()
 		ch.lastVideoAt = now
 		ch.videoFramesSent++
 		ch.videoBytesSent += uint64(len(au))
 		ch.lastNominalDur = pacer.nominalDur
-		if isIdr && len(au) <= 512*1024 {
+		if isIdr && len(au) <= 2*1024*1024 {
 			ch.lastIDR = append(ch.lastIDR[:0], au...)
 			ch.lastIDRAt = now
 		}
@@ -961,6 +1187,10 @@ func (e *Engine) handleAudioIngest(w http.ResponseWriter, r *http.Request) {
 	const maxOpusPktBytes = 64 * 1024
 	hdr := make([]byte, 27)
 	pktBuf := make([]byte, 0, 2048)
+	// Wall-clock-locked audio pacer prevents Audio RTP timestamps from ever drifting behind Video RTP
+	// during WASAPI silence/DTX gaps (fixes WebRTC StreamSynchronization multi-second video delay!)
+	audioPacer := newFramePacer(50.0)
+	audioPacer.maxClampDur = 200 * time.Millisecond
 
 	for {
 		if ch.audioIngestGen.Load() != gen {
@@ -1026,10 +1256,13 @@ func (e *Engine) handleAudioIngest(w http.ResponseWriter, r *http.Request) {
 				if len(pktBuf) > 0 && !bytes.HasPrefix(pktBuf, []byte("OpusHead")) && !bytes.HasPrefix(pktBuf, []byte("OpusTags")) {
 					out := make([]byte, len(pktBuf))
 					copy(out, pktBuf)
-					dur := opusPacketDuration(out)
+					now := time.Now()
+					pktDur := opusPacketDuration(out)
+					audioPacer.nominalDur = pktDur
+					dur := audioPacer.nextDuration(now)
 					ch.broadcastAudioSample(out, dur)
 					ch.mu.Lock()
-					ch.lastAudioAt = time.Now()
+					ch.lastAudioAt = now
 					ch.audioPktsSent++
 					ch.mu.Unlock()
 				}
@@ -1053,9 +1286,9 @@ func (e *Engine) handleAudioTap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Wait briefly for On-Demand audio encoder to emit live Ogg OpusHead/OpusTags headers
+	// Wait for On-Demand audio encoder to emit live Ogg OpusHead/OpusTags headers (4000ms covers cold WASAPI + Opus wake-up over Tunnel, T-03)
 	var headPage, tagsPage []byte
-	deadline := time.Now().Add(800 * time.Millisecond)
+	deadline := time.Now().Add(4000 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		ch.mu.RLock()
 		audioLive := time.Since(ch.lastAudioAt) < 5*time.Second
@@ -1125,10 +1358,19 @@ func (e *Engine) handleTap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tap := make(chan []byte, 8)
+	ts := &tapSink{ch: make(chan []byte, 24)}
 	ch.mu.Lock()
-	ch.taps[tap] = struct{}{}
+	ch.taps[ts] = struct{}{}
 	totalNow := len(ch.viewers) + len(ch.taps)
+	extNow := ch.externalWebRtcCountLocked()
+	ch.notifySeq++
+	joinSeq := ch.notifySeq
+	ch.latestNotifySeq.Store(joinSeq)
+	chCodec := ch.codec
+	if chCodec == "" {
+		chCodec = "h264"
+	}
+	vps := append([]byte(nil), ch.vps...)
 	sps := append([]byte(nil), ch.sps...)
 	pps := append([]byte(nil), ch.pps...)
 	var cachedIdr []byte
@@ -1137,18 +1379,27 @@ func (e *Engine) handleTap(w http.ResponseWriter, r *http.Request) {
 	}
 	ch.mu.Unlock()
 
-	// Ensure on-demand encoder wakes up for tap viewers with authoritative count
-	e.notifyNode(fmt.Sprintf("/internal/viewer-join/%s?count=%d", id, totalNow))
+	// Ensure on-demand encoder wakes up for tap viewers with authoritative count & monotonic seq (R3-03)
+	e.notifyViewerEvent(ch, "viewer-join", totalNow, extNow, joinSeq)
 
 	defer func() {
 		ch.mu.Lock()
-		delete(ch.taps, tap)
+		delete(ch.taps, ts)
 		rem := len(ch.viewers) + len(ch.taps)
+		extRem := ch.externalWebRtcCountLocked()
+		ch.notifySeq++
+		leaveSeq := ch.notifySeq
+		ch.latestNotifySeq.Store(leaveSeq)
 		ch.mu.Unlock()
-		go e.notifyNode(fmt.Sprintf("/internal/viewer-leave/%s?count=%d", id, rem))
+		go e.notifyViewerEvent(ch, "viewer-leave", rem, extRem, leaveSeq)
 	}()
 
-	w.Header().Set("Content-Type", "video/h264")
+	if chCodec == "h265" {
+		w.Header().Set("Content-Type", "video/h265")
+	} else {
+		w.Header().Set("Content-Type", "video/h264")
+	}
+	w.Header().Set("X-Video-Codec", chCodec)
 	w.Header().Set("Cache-Control", "no-store")
 	flusher, _ := w.(http.Flusher)
 
@@ -1162,8 +1413,13 @@ func (e *Engine) handleTap(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 		gotIdr = true
+		ts.gotIdr.Store(true)
 	} else if len(sps) > 0 && len(pps) > 0 {
 		sc := []byte{0x00, 0x00, 0x00, 0x01}
+		if chCodec == "h265" && len(vps) > 0 {
+			_, _ = w.Write(sc)
+			_, _ = w.Write(vps)
+		}
 		_, _ = w.Write(sc)
 		_, _ = w.Write(sps)
 		_, _ = w.Write(sc)
@@ -1178,12 +1434,13 @@ func (e *Engine) handleTap(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case data := <-tap:
+		case data := <-ts.ch:
 			if !gotIdr {
-				if !hasIdrNal(data) {
+				if !hasKeyNal(data, chCodec) {
 					continue
 				}
 				gotIdr = true
+				ts.gotIdr.Store(true)
 			}
 			if _, err := w.Write(data); err != nil {
 				return
@@ -1251,7 +1508,16 @@ func (e *Engine) handleWhep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pc, err := e.api.NewPeerConnection(webrtc.Configuration{ICEServers: nil})
+	isExt := r.URL.Query().Get("external") == "1"
+	useStun := isExt && r.URL.Query().Get("stun") != "0"
+	var pc *webrtc.PeerConnection
+	if useStun && e.extApi != nil {
+		pc, err = e.extApi.NewPeerConnection(webrtc.Configuration{
+			ICEServers: defaultPublicStunServers(),
+		})
+	} else {
+		pc, err = e.api.NewPeerConnection(webrtc.Configuration{ICEServers: nil})
+	}
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -1261,16 +1527,69 @@ func (e *Engine) handleWhep(w http.ResponseWriter, r *http.Request) {
 	wantsAudio := strings.Contains(offerStr, "m=audio ")
 
 	sink := &viewerSink{
-		pc:   pc,
-		done: make(chan struct{}),
+		pc:         pc,
+		isExternal: isExt,
+		done:       make(chan struct{}),
 	}
 
-	drainRtcp := func(sender *webrtc.RTPSender) {
+	handleRtcp := func(sender *webrtc.RTPSender, isVideo bool) {
 		go func() {
-			rtcpBuf := make([]byte, 1500)
 			for {
-				if _, _, err := sender.Read(rtcpBuf); err != nil {
+				pkts, _, err := sender.ReadRTCP()
+				if err != nil {
 					return
+				}
+				if !isVideo || ch.isAudio {
+					continue
+				}
+				for _, pkt := range pkts {
+					switch p := pkt.(type) {
+					case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+						ch.pliCount.Add(1)
+						// Fast recovery: re-seed cached IDR (<2500ms) on PLI/FIR so Android TV recovers from Wi-Fi loss in <50ms!
+						nowMs := time.Now().UnixMilli()
+						prevSeed := sink.lastPliSeed.Load()
+						if nowMs-prevSeed >= 600 && sink.lastPliSeed.CompareAndSwap(prevSeed, nowMs) {
+							ch.mu.RLock()
+							fresh := len(ch.lastIDR) > 0 && time.Since(ch.lastIDRAt) < 2500*time.Millisecond
+							var cp []byte
+							dur := ch.lastNominalDur
+							if fresh {
+								cp = make([]byte, len(ch.lastIDR))
+								copy(cp, ch.lastIDR)
+							}
+							ch.mu.RUnlock()
+							if fresh && sink.videoCh != nil {
+								if dur <= 0 {
+									dur = 17 * time.Millisecond
+								}
+								select {
+								case sink.videoCh <- media.Sample{Data: cp, Duration: dur}:
+									sink.gotIdr.Store(true)
+								default:
+								}
+							}
+						}
+					case *rtcp.TransportLayerNack:
+						ch.nackCount.Add(uint64(len(p.Nacks)))
+					case *rtcp.ReceiverReport:
+						var maxLoss uint8
+						for _, rep := range p.Reports {
+							if rep.FractionLost > maxLoss {
+								maxLoss = rep.FractionLost
+							}
+						}
+						lossPctX100 := uint32(float64(maxLoss) * 10000.0 / 256.0)
+						ch.lossPctX100.Store(lossPctX100)
+						// Notify Node (rate-limited every 3s) for congestion telemetry / adaptive bitrate (R3-20)
+						nowMs := time.Now().UnixMilli()
+						prevAlert := ch.lastRtcpAlertMs.Load()
+						if nowMs-prevAlert >= 3000 && ch.lastRtcpAlertMs.CompareAndSwap(prevAlert, nowMs) {
+							lossPct := float64(lossPctX100) / 100.0
+							go e.notifyNode(fmt.Sprintf("/internal/rtcp-feedback/%s?lossPct=%.2f&pli=%d&nack=%d",
+								ch.id, lossPct, ch.pliCount.Load(), ch.nackCount.Load()))
+						}
+					}
 				}
 			}
 		}()
@@ -1298,14 +1617,25 @@ func (e *Engine) handleWhep(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		drainRtcp(sender)
+		handleRtcp(sender, false)
 		sink.audioTrack = aTrack
-		sink.audioCh = make(chan media.Sample, 12)
+		sink.audioCh = make(chan media.Sample, 24)
 	} else {
-		// Leave SDPFmtpLine empty so Pion negotiates the best mutually supported H.264 profile (High -> Main -> Baseline)!
+		chCodec := ch.getCodec()
+		videoMime := webrtc.MimeTypeH264
+		if chCodec == "h265" {
+			if !strings.Contains(strings.ToUpper(offerStr), "H265/90000") {
+				_ = pc.Close()
+				w.Header().Set("X-Codec-Mismatch", "h265")
+				http.Error(w, "Browser does not advertise WebRTC H.265/HEVC support", http.StatusUnsupportedMediaType)
+				return
+			}
+			videoMime = webrtc.MimeTypeH265
+		}
+		// Leave SDPFmtpLine empty so Pion negotiates the best mutually supported H.264/H.265 profile!
 		vTrack, err := webrtc.NewTrackLocalStaticSample(
 			webrtc.RTPCodecCapability{
-				MimeType:  webrtc.MimeTypeH264,
+				MimeType:  videoMime,
 				ClockRate: 90000,
 			},
 			"video-"+id,
@@ -1322,9 +1652,9 @@ func (e *Engine) handleWhep(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		drainRtcp(sender)
+		handleRtcp(sender, true)
 		sink.videoTrack = vTrack
-		sink.videoCh = make(chan media.Sample, 3)
+		sink.videoCh = make(chan media.Sample, 18)
 
 		// Bundle THIS screen's own isolated Opus audio track into the same WebRTC PeerConnection & MediaStream!
 		if wantsAudio {
@@ -1340,9 +1670,9 @@ func (e *Engine) handleWhep(w http.ResponseWriter, r *http.Request) {
 			)
 			if err == nil {
 				if aSender, err := pc.AddTrack(aTrack); err == nil {
-					drainRtcp(aSender)
+					handleRtcp(aSender, false)
 					sink.audioTrack = aTrack
-					sink.audioCh = make(chan media.Sample, 12)
+					sink.audioCh = make(chan media.Sample, 24)
 				}
 			}
 		}
@@ -1371,9 +1701,13 @@ func (e *Engine) handleWhep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	gatherWait := 600 * time.Millisecond
+	if useStun {
+		gatherWait = 1800 * time.Millisecond
+	}
 	select {
 	case <-gatherComplete:
-	case <-time.After(600 * time.Millisecond):
+	case <-time.After(gatherWait):
 	}
 
 	ld := pc.LocalDescription()
@@ -1385,11 +1719,9 @@ func (e *Engine) handleWhep(w http.ResponseWriter, r *http.Request) {
 
 	sessionId := fmt.Sprintf("s%d", e.sessionSeq.Add(1))
 	sink.startWriters()
-	totalNow := ch.addViewer(sink)
-	if !ch.isAudio {
-		// Wake up On-Demand encoder with authoritative viewer count AFTER handshake succeeded!
-		e.notifyNode(fmt.Sprintf("/internal/viewer-join/%s?count=%d", id, totalNow))
-	}
+	totalNow, extNow, joinSeq := ch.addViewer(sink)
+	// Wake up On-Demand video encoder OR /wall system audio encoder (R3-02) with authoritative count & monotonic seq!
+	e.notifyViewerEvent(ch, "viewer-join", totalNow, extNow, joinSeq)
 
 	var discMu sync.Mutex
 	var discTimer *time.Timer
@@ -1413,9 +1745,9 @@ func (e *Engine) handleWhep(w http.ResponseWriter, r *http.Request) {
 			e.sessionsMu.Unlock()
 
 			_ = pc.Close()
-			rem, removed := ch.removeViewer(pc)
-			if !ch.isAudio && removed {
-				go e.notifyNode(fmt.Sprintf("/internal/viewer-leave/%s?count=%d", id, rem))
+			rem, extRem, removed, leaveSeq := ch.removeViewer(pc)
+			if removed {
+				go e.notifyViewerEvent(ch, "viewer-leave", rem, extRem, leaveSeq)
 			}
 		})
 	}
@@ -1436,11 +1768,15 @@ func (e *Engine) handleWhep(w http.ResponseWriter, r *http.Request) {
 
 	var seedOnce sync.Once
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		if state == webrtc.PeerConnectionStateConnected && !ch.isAudio {
-			seedOnce.Do(func() {
-				go ch.seedCachedIdr(sink)
-			})
+		if state == webrtc.PeerConnectionStateConnected {
+			sink.connected.Store(true)
+			if !ch.isAudio {
+				seedOnce.Do(func() {
+					go ch.seedCachedIdr(sink)
+				})
+			}
 		} else if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
+			sink.connected.Store(false)
 			cleanupViewer()
 		}
 	})
@@ -1493,16 +1829,26 @@ func (e *Engine) handleStats(w http.ResponseWriter, r *http.Request) {
 			frames = ch.audioPktsSent
 			active = time.Since(ch.lastAudioAt) < 3*time.Second
 		}
+		chCodec := ch.codec
+		if chCodec == "" {
+			chCodec = "h264"
+		}
 		out[id] = map[string]any{
-			"viewers":      len(ch.viewers) + len(ch.taps),
-			"webrtc":       len(ch.viewers),
-			"taps":         len(ch.taps),
-			"audioTaps":    len(ch.audioTaps),
-			"framesSent":   frames,
-			"audioPackets": ch.audioPktsSent,
-			"liveKbps":     ch.liveKbps,
-			"active":       active,
-			"audioActive":  time.Since(ch.lastAudioAt) < 3*time.Second,
+			"viewers":       len(ch.viewers) + len(ch.taps),
+			"webrtc":        len(ch.viewers),
+			"extWebrtc":     ch.externalWebRtcCountLocked(),
+			"taps":          len(ch.taps),
+			"audioTaps":     len(ch.audioTaps),
+			"framesSent":    frames,
+			"audioPackets":  ch.audioPktsSent,
+			"liveKbps":      ch.liveKbps,
+			"active":        active,
+			"audioActive":   time.Since(ch.lastAudioAt) < 3*time.Second,
+			"codec":         chCodec,
+			"rtpIngestPort": ch.rtpPort,
+			"pliCount":      ch.pliCount.Load(),
+			"nackCount":     ch.nackCount.Load(),
+			"lossPct":       float64(ch.lossPctX100.Load()) / 100.0,
 		}
 		ch.mu.RUnlock()
 	}
@@ -1548,7 +1894,47 @@ func (e *Engine) handlePlayoutDelay(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// DELETE /internal/channel/{id} — removes deleted TV channel from Engine.channels (R3-36)
+func (e *Engine) handleChannelDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete && r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/internal/channel/"), "/")
+	if id == "" || id == "audio" || id == "mirror" {
+		http.Error(w, "invalid channel id", http.StatusBadRequest)
+		return
+	}
+	e.mu.Lock()
+	ch, existed := e.channels[id]
+	if existed {
+		delete(e.channels, id)
+	}
+	e.mu.Unlock()
+	if ch != nil {
+		ch.videoIngestGen.Add(1)
+		ch.audioIngestGen.Add(1)
+		ch.mu.Lock()
+		if ch.rtpConn != nil {
+			_ = ch.rtpConn.Close()
+			ch.rtpConn = nil
+			ch.rtpPort = 0
+		}
+		for pc, sink := range ch.viewers {
+			sink.stop()
+			_ = pc.Close()
+		}
+		ch.viewers = make(map[*webrtc.PeerConnection]*viewerSink)
+		ch.mu.Unlock()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "deleted": existed})
+}
+
 func main() {
+	restoreTimer := enableHighResTimer()
+	defer restoreTimer()
+
 	httpPort := flag.Int("http-port", 8889, "Local WHEP & ingest HTTP port")
 	mediaPort := flag.Int("media-port", 8189, "WebRTC UDP/TCP Mux media port")
 	maxPlayoutMs := flag.Int("max-playout-ms", 120, "Maximum RTP playout-delay ceiling in ms (LAN=60, Wi-Fi=120, Hotspot=150, Tunnel=300)")
@@ -1564,6 +1950,8 @@ func main() {
 	mux.HandleFunc("/ingest/video/", eng.handleVideoIngest)
 	mux.HandleFunc("/ingest/audio/", eng.handleAudioIngest)
 	mux.HandleFunc("/ingest/audio", eng.handleAudioIngest)
+	mux.HandleFunc("/internal/ingest-rtp/", eng.handleRtpIngestSetup)
+	mux.HandleFunc("/internal/channel/", eng.handleChannelDelete)
 	mux.HandleFunc("/tap/", eng.handleTap)
 	mux.HandleFunc("/tap-audio/", eng.handleAudioTap)
 	mux.HandleFunc("/internal/stats", eng.handleStats)

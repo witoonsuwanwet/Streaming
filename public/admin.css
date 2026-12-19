@@ -438,6 +438,14 @@ html, body {
 
 .state-pill.standby .dot { background: var(--amber); }
 
+.state-pill.warn {
+  color: #fde047;
+  border-color: rgba(234, 179, 8, 0.35);
+  background: rgba(234, 179, 8, 0.1);
+}
+
+.state-pill.warn .dot { background: var(--amber); }
+
 .state-pill.err {
   color: #fca5a5;
   border-color: rgba(239, 68, 68, 0.35);
@@ -1504,9 +1512,22 @@ html, body {
 }
 
 .screen-card.is-standby-holding,
-#dup-card.is-standby-holding {
+#dup-card.is-standby-holding,
+.list-item.is-standby-holding {
   border-color: rgba(56, 189, 248, 0.55);
   box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.18);
+}
+
+.list-item .standby-toggle-pill {
+  height: 28px;
+  padding: 0 7px 0 9px;
+  font-size: 12px;
+}
+
+.tv-standby-status {
+  color: #7dd3fc;
+  font-size: 12.5px;
+  font-weight: 500;
 }
 
 /* ===== STANDBY LOGO CONFIG DRAWER & MINI PREVIEW ===== */

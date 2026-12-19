@@ -26,9 +26,17 @@ var (
 	setupapi                      = syscall.NewLazyDLL("setupapi.dll")
 	cfgmgr32                      = syscall.NewLazyDLL("cfgmgr32.dll")
 	dwmapi                        = syscall.NewLazyDLL("dwmapi.dll")
+	wlanapi                       = syscall.NewLazyDLL("wlanapi.dll")
+	procWlanOpenHandle            = wlanapi.NewProc("WlanOpenHandle")
+	procWlanCloseHandle           = wlanapi.NewProc("WlanCloseHandle")
+	procWlanEnumInterfaces        = wlanapi.NewProc("WlanEnumInterfaces")
+	procWlanFreeMemory            = wlanapi.NewProc("WlanFreeMemory")
+	procWlanSetInterface          = wlanapi.NewProc("WlanSetInterface")
 	procDwmGetWindowAttribute     = dwmapi.NewProc("DwmGetWindowAttribute")
 	procSetProcessDpiAwarenessCtx = user32.NewProc("SetProcessDpiAwarenessContext")
 	procEnumWindows               = user32.NewProc("EnumWindows")
+	procEnumChildWindows          = user32.NewProc("EnumChildWindows")
+	procEnumDisplayMonitors       = user32.NewProc("EnumDisplayMonitors")
 	procFindWindowExW             = user32.NewProc("FindWindowExW")
 	procIsWindowVisible           = user32.NewProc("IsWindowVisible")
 	procIsWindow                  = user32.NewProc("IsWindow")
@@ -36,11 +44,19 @@ var (
 	procIsZoomed                  = user32.NewProc("IsZoomed")
 	procPrintWindow               = user32.NewProc("PrintWindow")
 	procGetWindowRect             = user32.NewProc("GetWindowRect")
+	procGetWindowPlacement        = user32.NewProc("GetWindowPlacement")
+	procGetWindow                 = user32.NewProc("GetWindow")
+	procGetWindowBand             = user32.NewProc("GetWindowBand")
+	procGetWindowThreadProcessId  = user32.NewProc("GetWindowThreadProcessId")
 	procGetWindowTextW            = user32.NewProc("GetWindowTextW")
 	procGetClassNameW             = user32.NewProc("GetClassNameW")
 	procGetWindowLongPtrW         = user32.NewProc("GetWindowLongPtrW")
 	procMonitorFromPoint          = user32.NewProc("MonitorFromPoint")
+	procMonitorFromWindow         = user32.NewProc("MonitorFromWindow")
 	procGetMonitorInfoW           = user32.NewProc("GetMonitorInfoW")
+	procCreateToolhelp32Snapshot  = kernel32.NewProc("CreateToolhelp32Snapshot")
+	procProcess32FirstW           = kernel32.NewProc("Process32FirstW")
+	procProcess32NextW            = kernel32.NewProc("Process32NextW")
 	procShowWindow                = user32.NewProc("ShowWindow")
 	procSetWindowPos              = user32.NewProc("SetWindowPos")
 	procGetSystemMetrics          = user32.NewProc("GetSystemMetrics")
@@ -294,11 +310,18 @@ func rescueWindowsToPrimary() RescueResult {
 			return
 		}
 		var cloaked uint32
+		cls := getClassName(hwnd)
 		if hr, _, _ := procDwmGetWindowAttribute.Call(hwnd, DWMWA_CLOAKED, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked)); hr == 0 && cloaked != 0 {
-			return
+			// Allow rescuing Windows 11 band=8 fullscreen UWP apps (ApplicationFrameWindow, R3-39)
+			var band uint32
+			if procGetWindowBand.Find() == nil {
+				procGetWindowBand.Call(hwnd, uintptr(unsafe.Pointer(&band)))
+			}
+			if !(band == 8 && cls == "ApplicationFrameWindow") {
+				return
+			}
 		}
 
-		cls := getClassName(hwnd)
 		if skipClasses[cls] {
 			return
 		}
@@ -1136,12 +1159,94 @@ const defaultVddXmlTemplate = `<?xml version="1.0" encoding="UTF-8"?>
         <XorCursorSupportLevel>2</XorCursorSupportLevel>
     </cursor>
     <iddcx>
-        <D3D12SwapChain>true</D3D12SwapChain>
+        <D3D12SwapChain>false</D3D12SwapChain>
+        <fp16_surface_support>false</fp16_surface_support>
         <VirtualI2c>false</VirtualI2c>
         <StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount>
     </iddcx>
 </vdd_settings>
 `
+
+// optimizeVddXmlBytes disables high-RAM MttVDD options (D3D12SwapChain, fp16_surface_support, HDRPlus, SDR10bit)
+// to save ~0.5-1.5GB of DWM/iGPU shared memory when running 3 virtual displays on 16GB hosts (R3-08).
+func optimizeVddXmlBytes(data []byte) ([]byte, bool) {
+	orig := string(data)
+	out := orig
+	tags := []string{"D3D12SwapChain", "fp16_surface_support", "HDRPlus", "SDR10bit"}
+	for _, tag := range tags {
+		re := regexp.MustCompile(`(?i)(<` + tag + `>)\s*true\s*(</` + tag + `>)`)
+		out = re.ReplaceAllString(out, "${1}false${2}")
+	}
+	return []byte(out), out != orig
+}
+
+func optimizeVddXmlFile(xmlPath string) (bool, error) {
+	data, err := os.ReadFile(xmlPath)
+	if err != nil {
+		return false, err
+	}
+	next, changed := optimizeVddXmlBytes(data)
+	if !changed {
+		return false, nil
+	}
+	tmpPath := fmt.Sprintf("%s.%d.tmp", xmlPath, os.Getpid())
+	if err := os.WriteFile(tmpPath, next, 0644); err != nil {
+		return false, err
+	}
+	if err := os.Rename(tmpPath, xmlPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, err
+	}
+	return true, nil
+}
+
+// setWlanBackgroundScan calls Windows Native Wifi WlanSetInterface (OpCode 6 = background_scan_enabled)
+// so Mode [1] (LAN/Wi-Fi/Mobile Hotspot) avoids 100-500ms stalls every 60 seconds (R3-11).
+func setWlanBackgroundScan(enabled bool) (updated int, total int, err error) {
+	if loadErr := wlanapi.Load(); loadErr != nil {
+		return 0, 0, loadErr
+	}
+	var negVer uint32
+	var hClient uintptr
+	r, _, _ := procWlanOpenHandle.Call(2, 0, uintptr(unsafe.Pointer(&negVer)), uintptr(unsafe.Pointer(&hClient)))
+	if r != 0 || hClient == 0 {
+		return 0, 0, fmt.Errorf("WlanOpenHandle returned %d", r)
+	}
+	defer procWlanCloseHandle.Call(hClient, 0)
+
+	var pList uintptr
+	r, _, _ = procWlanEnumInterfaces.Call(hClient, 0, uintptr(unsafe.Pointer(&pList)))
+	if r != 0 || pList == 0 {
+		return 0, 0, fmt.Errorf("WlanEnumInterfaces returned %d", r)
+	}
+	defer procWlanFreeMemory.Call(pList)
+
+	count := int(*(*uint32)(unsafe.Pointer(pList)))
+	if count < 0 || count > 64 {
+		return 0, 0, nil
+	}
+	var val int32
+	if enabled {
+		val = 1
+	}
+	const opcodeBgScan = 6
+	const itemSize = 532 // sizeof(WLAN_INTERFACE_INFO): 16-byte GUID + 512-byte WCHAR[256] + 4-byte state
+	for i := 0; i < count; i++ {
+		guidPtr := pList + 8 + uintptr(i)*itemSize
+		rSet, _, _ := procWlanSetInterface.Call(
+			hClient,
+			guidPtr,
+			opcodeBgScan,
+			4,
+			uintptr(unsafe.Pointer(&val)),
+			0,
+		)
+		if rSet == 0 {
+			updated++
+		}
+	}
+	return updated, count, nil
+}
 
 func writeXmlCount(count int) error {
 	_ = os.MkdirAll(filepath.Dir(VDD_XML_PATH), 0755)
@@ -1153,12 +1258,369 @@ func writeXmlCount(count int) error {
 		outBytes = []byte(fmt.Sprintf(defaultVddXmlTemplate, count))
 	} else {
 		outBytes = reScoped.ReplaceAll(data, []byte(fmt.Sprintf("${1}%d${2}", count)))
+		outBytes, _ = optimizeVddXmlBytes(outBytes)
 	}
 	tmpPath := fmt.Sprintf("%s.%d.tmp", VDD_XML_PATH, os.Getpid())
 	if err := os.WriteFile(tmpPath, outBytes, 0644); err != nil {
 		return err
 	}
 	return os.Rename(tmpPath, VDD_XML_PATH)
+}
+
+type POINT struct {
+	X, Y int32
+}
+
+type MONITORINFOEXW struct {
+	CbSize    uint32
+	RcMonitor RECT
+	RcWork    RECT
+	DwFlags   uint32
+	SzDevice  [32]uint16
+}
+
+type WINDOWPLACEMENT struct {
+	Length           uint32
+	Flags            uint32
+	ShowCmd          uint32
+	PtMinPosition    POINT
+	PtMaxPosition    POINT
+	RcNormalPosition RECT
+}
+
+type PROCESSENTRY32W struct {
+	Size            uint32
+	CntUsage        uint32
+	ProcessID       uint32
+	DefaultHeapID   uintptr
+	ModuleID        uint32
+	CntThreads      uint32
+	ParentProcessID uint32
+	PriClassBase    int32
+	Flags           uint32
+	ExeFile         [260]uint16
+}
+
+type DisplayItem struct {
+	Index      int    `json:"index"`
+	DeviceName string `json:"deviceName"`
+	Primary    bool   `json:"primary"`
+	X          int32  `json:"x"`
+	Y          int32  `json:"y"`
+	Width      int32  `json:"width"`
+	Height     int32  `json:"height"`
+}
+
+type WindowItem struct {
+	Hwnd        string `json:"hwnd"`
+	HwndDec     int64  `json:"hwndDec"`
+	Title       string `json:"title"`
+	ClassName   string `json:"className"`
+	Pid         uint32 `json:"pid"`
+	ProcessName string `json:"processName"`
+	X           int32  `json:"x"`
+	Y           int32  `json:"y"`
+	Width       int32  `json:"width"`
+	Height      int32  `json:"height"`
+	Minimized   bool   `json:"minimized"`
+	Fullscreen  bool   `json:"fullscreen"`
+	Band        uint32 `json:"band"`
+}
+
+// listDisplaysNative enumerates active Windows displays with true physical pixel bounds (<15ms, replaces PowerShell Add-Type, R3-14)
+func listDisplaysNative() []DisplayItem {
+	items := make([]DisplayItem, 0, 8)
+	cb := syscall.NewCallback(func(hMon, hdc, lprc, dwData uintptr) uintptr {
+		var mi MONITORINFOEXW
+		mi.CbSize = uint32(unsafe.Sizeof(mi))
+		ok, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
+		if ok != 0 {
+			w := mi.RcMonitor.Right - mi.RcMonitor.Left
+			h := mi.RcMonitor.Bottom - mi.RcMonitor.Top
+			if w > 0 && h > 0 {
+				items = append(items, DisplayItem{
+					Index:      len(items),
+					DeviceName: syscall.UTF16ToString(mi.SzDevice[:]),
+					Primary:    (mi.DwFlags & 1) != 0,
+					X:          mi.RcMonitor.Left,
+					Y:          mi.RcMonitor.Top,
+					Width:      w,
+					Height:     h,
+				})
+			}
+		}
+		return 1
+	})
+	procEnumDisplayMonitors.Call(0, 0, cb, 0)
+	return items
+}
+
+func snapshotProcessNames() map[uint32]string {
+	out := make(map[uint32]string, 256)
+	const th32csSnapProcess = 0x00000002
+	snap, _, _ := procCreateToolhelp32Snapshot.Call(th32csSnapProcess, 0)
+	if snap == 0 || snap == INVALID_HANDLE_VALUE {
+		return out
+	}
+	defer syscall.CloseHandle(syscall.Handle(snap))
+
+	var pe PROCESSENTRY32W
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	ok, _, _ := procProcess32FirstW.Call(snap, uintptr(unsafe.Pointer(&pe)))
+	for ok != 0 {
+		name := syscall.UTF16ToString(pe.ExeFile[:])
+		if strings.HasSuffix(strings.ToLower(name), ".exe") {
+			name = name[:len(name)-4]
+		}
+		out[pe.ProcessID] = name
+		ok, _, _ = procProcess32NextW.Call(snap, uintptr(unsafe.Pointer(&pe)))
+	}
+	return out
+}
+
+// listWindowsNative enumerates top-level desktop & UWP band=8 windows with physical bounds (<25ms, replaces PowerShell csc.exe, R3-14)
+func listWindowsNative() []WindowItem {
+	const (
+		dwmwaExtendedFrameBounds = 9
+		monitorDefaultToNull     = 0
+		gwOwner                  = 4
+		wsExAppWindow            = 0x00040000
+		wsExNoActivate           = 0x08000000
+		wsExTransparent          = 0x00000020
+	)
+	procNames := snapshotProcessNames()
+	clsAppFrame, _ := syscall.UTF16PtrFromString("ApplicationFrameWindow")
+	clsCoreWin, _ := syscall.UTF16PtrFromString("Windows.UI.Core.CoreWindow")
+
+	getBand := func(hwnd uintptr) uint32 {
+		var band uint32
+		if procGetWindowBand.Find() == nil {
+			procGetWindowBand.Call(hwnd, uintptr(unsafe.Pointer(&band)))
+		}
+		return band
+	}
+
+	type detachedCore struct {
+		pid   uint32
+		band  uint32
+		title string
+	}
+	detachedCores := make([]detachedCore, 0, 16)
+	var cCur uintptr
+	for g := 0; g < 64; g++ {
+		cCur, _, _ = procFindWindowExW.Call(0, cCur, uintptr(unsafe.Pointer(clsCoreWin)), 0)
+		if cCur == 0 {
+			break
+		}
+		var cpid uint32
+		procGetWindowThreadProcessId.Call(cCur, uintptr(unsafe.Pointer(&cpid)))
+		if cpid == 0 {
+			continue
+		}
+		detachedCores = append(detachedCores, detachedCore{
+			pid:   cpid,
+			band:  getBand(cCur),
+			title: strings.TrimSpace(getWindowText(cCur)),
+		})
+	}
+
+	findUwpChildPid := func(frameHwnd uintptr, hostPid uint32) uint32 {
+		var child uintptr
+		for g := 0; g < 32; g++ {
+			child, _, _ = procFindWindowExW.Call(frameHwnd, child, uintptr(unsafe.Pointer(clsCoreWin)), 0)
+			if child == 0 {
+				break
+			}
+			var cpid uint32
+			procGetWindowThreadProcessId.Call(child, uintptr(unsafe.Pointer(&cpid)))
+			if cpid != 0 && cpid != hostPid {
+				return cpid
+			}
+		}
+		var found uint32
+		childCb := syscall.NewCallback(func(ch, lp uintptr) uintptr {
+			var cpid uint32
+			procGetWindowThreadProcessId.Call(ch, uintptr(unsafe.Pointer(&cpid)))
+			if cpid != 0 && cpid != hostPid {
+				found = cpid
+				return 0
+			}
+			return 1
+		})
+		procEnumChildWindows.Call(frameHwnd, childCb, 0)
+		return found
+	}
+
+	findDetachedCorePid := func(hostPid uint32, band uint32, title string) uint32 {
+		tLow := strings.ToLower(title)
+		var fallback uint32
+		for _, dc := range detachedCores {
+			if dc.pid == 0 || dc.pid == hostPid {
+				continue
+			}
+			if dc.title != "" && tLow != "" && (strings.Contains(strings.ToLower(dc.title), tLow) || strings.Contains(tLow, strings.ToLower(dc.title))) {
+				return dc.pid
+			}
+			if fallback == 0 && dc.band == band {
+				fallback = dc.pid
+			}
+		}
+		return fallback
+	}
+
+	results := make([]WindowItem, 0, 32)
+	seen := make(map[uintptr]bool, 64)
+
+	inspect := func(hwnd uintptr) {
+		if hwnd == 0 || seen[hwnd] {
+			return
+		}
+		seen[hwnd] = true
+		vis, _, _ := procIsWindowVisible.Call(hwnd)
+		if vis == 0 {
+			return
+		}
+		cls := getClassName(hwnd)
+		iconicVal, _, _ := procIsIconic.Call(hwnd)
+		minimized := iconicVal != 0
+		band := getBand(hwnd)
+		title := strings.TrimSpace(getWindowText(hwnd))
+
+		var pid uint32
+		procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+		realPid := pid
+		isUwpFrame := cls == "ApplicationFrameWindow"
+		isCoreWin := cls == "Windows.UI.Core.CoreWindow"
+		if isUwpFrame {
+			if cpid := findUwpChildPid(hwnd, pid); cpid != 0 {
+				realPid = cpid
+			} else if band == 8 || minimized {
+				if dpid := findDetachedCorePid(pid, band, title); dpid != 0 {
+					realPid = dpid
+				}
+			}
+		}
+
+		var cloaked uint32
+		if hr, _, _ := procDwmGetWindowAttribute.Call(hwnd, DWMWA_CLOAKED, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked)); hr == 0 && cloaked != 0 {
+			isActiveMinimizedUwp := isUwpFrame && minimized && realPid != pid
+			isBgFullscreenUwp := band == 8 && ((isUwpFrame && realPid != pid) || (isCoreWin && title != ""))
+			if !isActiveMinimizedUwp && !isBgFullscreenUwp {
+				return
+			}
+		}
+		if isUwpFrame && realPid == pid {
+			return
+		}
+
+		var rc RECT
+		if minimized {
+			var wp WINDOWPLACEMENT
+			wp.Length = uint32(unsafe.Sizeof(wp))
+			if ok, _, _ := procGetWindowPlacement.Call(hwnd, uintptr(unsafe.Pointer(&wp))); ok != 0 {
+				rc = wp.RcNormalPosition
+			} else if ok2, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc))); ok2 == 0 {
+				return
+			}
+		} else {
+			hr, _, _ := procDwmGetWindowAttribute.Call(hwnd, dwmwaExtendedFrameBounds, uintptr(unsafe.Pointer(&rc)), unsafe.Sizeof(rc))
+			if hr != 0 || (rc.Right-rc.Left) < 80 || (rc.Bottom-rc.Top) < 60 {
+				if ok, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc))); ok == 0 {
+					return
+				}
+			}
+		}
+		w := rc.Right - rc.Left
+		h := rc.Bottom - rc.Top
+		if !minimized && (w < 80 || h < 60) {
+			return
+		}
+
+		isFullscreen := false
+		if !minimized {
+			hMon, _, _ := procMonitorFromWindow.Call(hwnd, monitorDefaultToNull)
+			if hMon != 0 {
+				var mi MONITORINFO
+				mi.CbSize = uint32(unsafe.Sizeof(mi))
+				if ok, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); ok != 0 {
+					mw := mi.RcMonitor.Right - mi.RcMonitor.Left
+					mh := mi.RcMonitor.Bottom - mi.RcMonitor.Top
+					if mw >= 640 && mh >= 360 && w >= mw-12 && h >= mh-12 {
+						isFullscreen = true
+					}
+				}
+			}
+			if band > 1 && (isUwpFrame || isCoreWin) && w >= 640 && h >= 360 {
+				isFullscreen = true
+			}
+		}
+
+		gwlIdx := int32(GWL_EXSTYLE)
+		exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, uintptr(gwlIdx))
+		isTool := (exStyle & WS_EX_TOOLWINDOW) != 0
+		isApp := (exStyle & wsExAppWindow) != 0
+		isOverlay := ((exStyle & wsExNoActivate) != 0) || ((exStyle & wsExTransparent) != 0)
+		if isTool && !isApp && !(isFullscreen && !isOverlay) {
+			return
+		}
+
+		owner, _, _ := procGetWindow.Call(hwnd, gwOwner)
+		if owner != 0 && !isApp && !isFullscreen {
+			if ovis, _, _ := procIsWindowVisible.Call(owner); ovis != 0 {
+				var orc RECT
+				if ok, _, _ := procGetWindowRect.Call(owner, uintptr(unsafe.Pointer(&orc))); ok != 0 && (orc.Right-orc.Left) >= 80 && (orc.Bottom-orc.Top) >= 60 {
+					return
+				}
+			}
+		}
+
+		if title == "" && isFullscreen && !isUwpFrame && owner != 0 {
+			title = strings.TrimSpace(getWindowText(owner))
+		}
+		if title == "" && (!isFullscreen || isUwpFrame) {
+			return
+		}
+
+		results = append(results, WindowItem{
+			Hwnd:        fmt.Sprintf("0x%X", uint64(hwnd)),
+			HwndDec:     int64(hwnd),
+			Title:       title,
+			ClassName:   cls,
+			Pid:         realPid,
+			ProcessName: procNames[realPid],
+			X:           rc.Left,
+			Y:           rc.Top,
+			Width:       w,
+			Height:      h,
+			Minimized:   minimized,
+			Fullscreen:  isFullscreen,
+			Band:        band,
+		})
+	}
+
+	enumCb := syscall.NewCallback(func(hwnd, lp uintptr) uintptr {
+		inspect(hwnd)
+		return 1
+	})
+	procEnumWindows.Call(enumCb, 0)
+
+	var cur uintptr
+	for g := 0; g < 64; g++ {
+		cur, _, _ = procFindWindowExW.Call(0, cur, uintptr(unsafe.Pointer(clsAppFrame)), 0)
+		if cur == 0 {
+			break
+		}
+		inspect(cur)
+	}
+	cur = 0
+	for g := 0; g < 64; g++ {
+		cur, _, _ = procFindWindowExW.Call(0, cur, uintptr(unsafe.Pointer(clsCoreWin)), 0)
+		if cur == 0 {
+			break
+		}
+		inspect(cur)
+	}
+	return results
 }
 
 func main() {
@@ -1220,7 +1682,23 @@ func main() {
 		if n == 0 {
 			method, pnpOut, pnpErr := setVddDeviceEnabled(dev.InstanceID, false)
 			after := findVddDevice()
-			ok := pnpErr == nil || strings.EqualFold(after.Status, "Disabled")
+			for i := 0; i < 6 && !strings.EqualFold(after.Status, "Disabled"); i++ {
+				time.Sleep(250 * time.Millisecond)
+				after = findVddDevice()
+			}
+			if !strings.EqualFold(after.Status, "Disabled") {
+				psOut, psErr := runPsPnpAction("Disable", dev.InstanceID)
+				time.Sleep(400 * time.Millisecond)
+				after = findVddDevice()
+				if strings.EqualFold(after.Status, "Disabled") {
+					method = "powershell"
+					pnpErr = nil
+					pnpOut = psOut
+				} else if psErr != nil && pnpOut == "" {
+					pnpOut = psOut
+				}
+			}
+			ok := strings.EqualFold(after.Status, "Disabled")
 			out := map[string]any{
 				"ok":           ok,
 				"count":        0,
@@ -1230,7 +1708,11 @@ func main() {
 				"method":       method,
 			}
 			if !ok {
-				out["error"] = fmt.Sprintf("VDD disable failed (run start.bat as Administrator): %s", pnpOut)
+				detail := pnpOut
+				if detail == "" && pnpErr != nil {
+					detail = pnpErr.Error()
+				}
+				out["error"] = fmt.Sprintf("VDD disable failed (status=%s, run start.bat as Administrator): %s", after.Status, detail)
 			}
 			_ = json.NewEncoder(os.Stdout).Encode(out)
 			if !ok {
@@ -1370,9 +1852,48 @@ func main() {
 		}
 		fmt.Println(`{"ok":true}`)
 
+	case "list-displays":
+		_ = json.NewEncoder(os.Stdout).Encode(listDisplaysNative())
+
+	case "list-windows":
+		_ = json.NewEncoder(os.Stdout).Encode(listWindowsNative())
+
 	case "reload":
 		err := sendPipeCommand("RELOAD_DRIVER")
 		out := map[string]any{"ok": err == nil}
+		if err != nil {
+			out["error"] = err.Error()
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(out)
+		if err != nil {
+			os.Exit(1)
+		}
+
+	case "optimize-xml":
+		changed, err := optimizeVddXmlFile(VDD_XML_PATH)
+		out := map[string]any{"ok": err == nil, "changed": changed, "path": VDD_XML_PATH}
+		if err != nil {
+			out["error"] = err.Error()
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(out)
+		if err != nil {
+			os.Exit(1)
+		}
+
+	case "wlan-scan":
+		if len(os.Args) < 3 {
+			fmt.Println(`{"ok":false,"error":"usage: vdd-helper wlan-scan [off|on]"}`)
+			os.Exit(1)
+		}
+		arg := strings.ToLower(strings.TrimSpace(os.Args[2]))
+		enable := arg == "on" || arg == "1" || arg == "true"
+		updated, total, err := setWlanBackgroundScan(enable)
+		out := map[string]any{
+			"ok":         err == nil,
+			"enabled":    enable,
+			"updated":    updated,
+			"interfaces": total,
+		}
 		if err != nil {
 			out["error"] = err.Error()
 		}

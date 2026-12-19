@@ -25,12 +25,30 @@ try {
 
     foreach ($r in $rules) {
         Remove-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue
-        New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Action Allow -Protocol $r.Protocol -LocalPort $r.Port -Profile Private,Domain,Public | Out-Null
-        Write-Host "  [OK] $($r.Name)"
+        # Restrict LAN rules to Private & Domain profiles + LocalSubnet (never expose ports on Public Wi-Fi, R3-07)
+        New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Action Allow -Protocol $r.Protocol -LocalPort $r.Port -Profile Private,Domain -RemoteAddress LocalSubnet | Out-Null
+        Write-Host "  [OK] $($r.Name) (Private,Domain / LocalSubnet)"
+    }
+
+    # Narrowly scoped rules ONLY for Windows PC SoftAP subnet (192.168.137.0/24) which Windows may classify as Public
+    $softApRules = @(
+        @{ Name = "LAN Extend TV - SoftAP Web (TCP 8090)";             Protocol = "TCP"; Port = "8090"      },
+        @{ Name = "LAN Extend TV - SoftAP WebRTC (UDP 8189-8199)";     Protocol = "UDP"; Port = "8189-8199" },
+        @{ Name = "LAN Extend TV - SoftAP WebRTC (TCP 8189-8199)";     Protocol = "TCP"; Port = "8189-8199" },
+        @{ Name = "LAN Extend TV - SoftAP DNS (UDP 53)";               Protocol = "UDP"; Port = "53"        },
+        @{ Name = "LAN Extend TV - SoftAP Check (TCP 80)";             Protocol = "TCP"; Port = "80"        },
+        @{ Name = "LAN Extend TV - SoftAP HTTPS (TCP 443)";            Protocol = "TCP"; Port = "443"       },
+        @{ Name = "LAN Extend TV - SoftAP mDNS (UDP 5353)";            Protocol = "UDP"; Port = "5353"      }
+    )
+    foreach ($r in $softApRules) {
+        Remove-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue
+        New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Action Allow -Protocol $r.Protocol -LocalPort $r.Port -Profile Any -RemoteAddress 192.168.137.0/24 | Out-Null
+        Write-Host "  [OK] $($r.Name) (192.168.137.0/24)"
     }
 
     Write-Host ""
-    Write-Host "Done! Android TVs on your local Wi-Fi LAN can now connect."
+    Write-Host "Done! Devices on Private LAN or PC SoftAP (192.168.137.0/24) can connect safely."
+    Write-Host "Note: If using a Phone Mobile Hotspot, ensure its Windows network profile is set to 'Private'."
 } catch {
     Write-Error $_
 } finally {

@@ -15,7 +15,20 @@ class VddController {
     this.statusCache = null;
     this.statusCacheTs = 0;
     this.statusInFlight = null;
+    this._lastSetCountFailed = false;
     this._pnpQueue = Promise.resolve();
+    // Sweep any leftover temp thumbnails in config/_thumbs/ on startup (R3-23)
+    this.cleanupStaleThumbFiles();
+  }
+
+  cleanupStaleThumbFiles() {
+    fs.promises.readdir(this.thumbDir)
+      .then((files) => Promise.all(
+        files
+          .filter((f) => f.endsWith('.jpg') || f.endsWith('.tmp'))
+          .map((f) => fs.promises.unlink(path.join(this.thumbDir, f)).catch(() => {}))
+      ))
+      .catch(() => {});
   }
 
   _enqueuePnp(fn) {
@@ -96,6 +109,9 @@ class VddController {
             this.thumbCache.set(key, { buf, ts: Date.now(), pending: null });
             return buf;
           } catch {}
+          finally {
+            fs.promises.unlink(outPath).catch(() => {});
+          }
         }
         if (cached && cached.buf) {
           this.thumbCache.set(key, { buf: cached.buf, ts: cached.ts, pending: null });
@@ -147,6 +163,9 @@ class VddController {
             this.winThumbCache.set(key, { buf, ts: Date.now(), pending: null });
             return buf;
           } catch {}
+          finally {
+            fs.promises.unlink(outPath).catch(() => {});
+          }
         }
         this.winThumbCache.delete(key);
         return null;
@@ -278,9 +297,11 @@ class VddController {
     this.busy = true;
     try {
       return await this._enqueuePnp(async () => {
-        // Only clean up stale MttVDD-specific pnputil.exe orphans (never blanket taskkill /IM pnputil.exe)
-        const cachedInst = this.statusCache && this.statusCache.instanceId ? this.statusCache.instanceId : null;
-        await this._cleanupOrphanedVddPnpUtil(cachedInst);
+        // Only spawn PowerShell orphan-pnputil cleanup if a prior setVirtualCount timed out/failed (R3-40)
+        if (this._lastSetCountFailed) {
+          const cachedInst = this.statusCache && this.statusCache.instanceId ? this.statusCache.instanceId : null;
+          await this._cleanupOrphanedVddPnpUtil(cachedInst);
+        }
 
         const statusBefore = await this._getStatusUnlocked();
         let rescueInfo = { rescued: 0, windows: [] };
@@ -290,6 +311,7 @@ class VddController {
 
         // Timeout hierarchy: Node (45s) > helper disable+enable (~35s max) > single fallback pnputil (15s)
         const res = await this._runHelper(['set-count', String(n)], 45000);
+        this._lastSetCountFailed = !Boolean(res && res.ok);
         // Invalidate status cache so the next getStatus() reads post-change state
         this.statusCache = null;
         this.statusCacheTs = 0;

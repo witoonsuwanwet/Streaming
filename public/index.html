@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>LAN Extend — เลือกหน้าจอ</title>
-  <link rel="stylesheet" href="/tv.css?v=13">
+  <link rel="stylesheet" href="/tv.css?v=15">
 </head>
 <body>
   <!-- Minimal Studio Screen Selection -->
@@ -52,22 +52,6 @@
       <div class="spinner"></div>
       <div id="status-text">กำลังเชื่อมต่อสัญญาณภาพ...</div>
       <div id="status-sub" class="status-sub"></div>
-    </div>
-
-    <!-- Presentation Standby Logo Screen (Instant Crossfade, Keeps Stream Warm) -->
-    <div id="standby-overlay" class="standby-overlay theme-executive standby-hidden" aria-hidden="true">
-      <div class="standby-inner">
-        <div class="standby-logo-stage">
-          <img id="standby-logo-img" src="/standby-logo.png" alt="Logo">
-        </div>
-        <h2 id="standby-title" class="standby-title">RECRUIT TRAINING CENTER ACADEMIC SYSTEM</h2>
-        <p id="standby-subtitle" class="standby-subtitle">กรุณารอสักครู่ — กำลังเตรียมการนำเสนอ</p>
-        <div id="standby-clock-wrap" class="standby-clock-wrap">
-          <div id="standby-clock" class="standby-clock mono">--:--:--</div>
-          <div id="standby-date" class="standby-date"></div>
-        </div>
-        <div id="standby-screen-badge" class="standby-screen-badge mono">TV 1</div>
-      </div>
     </div>
 
     <div id="stats-box" class="stats-box mono hidden"></div>
@@ -122,6 +106,22 @@
     </div>
   </div>
 
-  <script src="/tv.js?v=23"></script>
+  <!-- Presentation Standby Logo Screen (Works both during playback AND while idle on menu!) -->
+  <div id="standby-overlay" class="standby-overlay theme-executive standby-hidden" aria-hidden="true">
+    <div class="standby-inner">
+      <div class="standby-logo-stage">
+        <img id="standby-logo-img" src="/standby-logo.png" alt="Logo">
+      </div>
+      <h2 id="standby-title" class="standby-title">RECRUIT TRAINING CENTER ACADEMIC SYSTEM</h2>
+      <p id="standby-subtitle" class="standby-subtitle">กรุณารอสักครู่ — กำลังเตรียมการนำเสนอ</p>
+      <div id="standby-clock-wrap" class="standby-clock-wrap">
+        <div id="standby-clock" class="standby-clock mono">--:--:--</div>
+        <div id="standby-date" class="standby-date"></div>
+      </div>
+      <div id="standby-screen-badge" class="standby-screen-badge mono">TV 1</div>
+    </div>
+  </div>
+
+  <script src="/tv.js?v=27"></script>
 </body>
 </html>

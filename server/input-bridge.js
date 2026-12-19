@@ -114,42 +114,55 @@ class InputBridge {
   }
 
   _resolveDisplayForScreen(screenId) {
-    const screen = screenId === 'mirror'
-      ? this.manager.getDuplicateConfig()
-      : this.manager.settings.screens.find((s) => s.id === screenId);
+    const screen = typeof this.manager._getScreenConfig === 'function'
+      ? this.manager._getScreenConfig(screenId)
+      : (screenId === 'mirror'
+          ? this.manager.getDuplicateConfig()
+          : this.manager.settings.screens.find((s) => s.id === screenId));
     const idx = screen ? Number(screen.displayIndex) || 0 : 0;
     const displays = this.manager.displays || [];
     return displays[idx] || displays[0] || { x: 0, y: 0, width: 1920, height: 1080 };
   }
 
   _mapNormalizedToPoint(screenId, nx, ny) {
-    const screen = screenId === 'mirror'
-      ? this.manager.getDuplicateConfig()
-      : this.manager.settings.screens.find((s) => s.id === screenId);
+    const screen = typeof this.manager._getScreenConfig === 'function'
+      ? this.manager._getScreenConfig(screenId)
+      : (screenId === 'mirror'
+          ? this.manager.getDuplicateConfig()
+          : this.manager.settings.screens.find((s) => s.id === screenId));
 
-    if (screen && screen.sourceType === 'window' && this.manager.windowBounds) {
-      const winRegion = this.manager.windowBounds.get(screenId);
-      if (winRegion && winRegion.width > 0 && winRegion.height > 0) {
-        const w = this.manager.workers.get(screenId);
-        const eff = (w && w.effectiveParams) || this.manager.resolveEffectiveParams(screen);
-        const outW = Math.max(64, Number(eff.width) || 1920);
-        const outH = Math.max(64, Number(eff.height) || 1080);
-        const scale = Math.min(outW / winRegion.width, outH / winRegion.height);
-        const fracW = (winRegion.width * scale) / outW;
-        const fracH = (winRegion.height * scale) / outH;
-        const padX = (1 - fracW) / 2;
-        const padY = (1 - fracH) / 2;
-        const wx = Math.max(0, Math.min(1, (nx - padX) / Math.max(0.001, fracW)));
-        const wy = Math.max(0, Math.min(1, (ny - padY) / Math.max(0.001, fracH)));
-        const minX = winRegion.absX + 2;
-        const maxX = winRegion.absX + Math.max(4, winRegion.width - 3);
-        const minY = winRegion.absY + 2;
-        const maxY = winRegion.absY + Math.max(4, winRegion.height - 3);
-        return {
-          x: Math.max(minX, Math.min(maxX, Math.round(winRegion.absX + wx * (winRegion.width - 1)))),
-          y: Math.max(minY, Math.min(maxY, Math.round(winRegion.absY + wy * (winRegion.height - 1)))),
-        };
-      }
+    let winRegion = null;
+    if (screen && screen.sourceType === 'wgc_window' && screen.winWidth > 0 && screen.winHeight > 0) {
+      winRegion = {
+        absX: Number(screen.winX) || 0,
+        absY: Number(screen.winY) || 0,
+        width: Number(screen.winWidth) || 0,
+        height: Number(screen.winHeight) || 0,
+      };
+    } else if (screen && screen.sourceType === 'window' && this.manager.windowBounds) {
+      winRegion = this.manager.windowBounds.get(screenId);
+    }
+
+    if (winRegion && winRegion.width > 0 && winRegion.height > 0) {
+      const w = this.manager.workers.get(screenId);
+      const eff = (w && w.effectiveParams) || this.manager.resolveEffectiveParams(screen);
+      const outW = Math.max(64, Number(eff.width) || 1920);
+      const outH = Math.max(64, Number(eff.height) || 1080);
+      const scale = Math.min(outW / winRegion.width, outH / winRegion.height);
+      const fracW = (winRegion.width * scale) / outW;
+      const fracH = (winRegion.height * scale) / outH;
+      const padX = (1 - fracW) / 2;
+      const padY = (1 - fracH) / 2;
+      const wx = Math.max(0, Math.min(1, (nx - padX) / Math.max(0.001, fracW)));
+      const wy = Math.max(0, Math.min(1, (ny - padY) / Math.max(0.001, fracH)));
+      const minX = winRegion.absX + 2;
+      const maxX = winRegion.absX + Math.max(4, winRegion.width - 3);
+      const minY = winRegion.absY + 2;
+      const maxY = winRegion.absY + Math.max(4, winRegion.height - 3);
+      return {
+        x: Math.max(minX, Math.min(maxX, Math.round(winRegion.absX + wx * (winRegion.width - 1)))),
+        y: Math.max(minY, Math.min(maxY, Math.round(winRegion.absY + wy * (winRegion.height - 1)))),
+      };
     }
 
     const disp = this._resolveDisplayForScreen(screenId);
@@ -248,6 +261,12 @@ class InputBridge {
         rejectUpgrade(socket, 'HTTP/1.1 403 Forbidden');
         return;
       }
+    } else if (/^win_[0-9a-f]+$/i.test(screenId)) {
+      const winCfg = typeof this.manager._getScreenConfig === 'function' ? this.manager._getScreenConfig(screenId) : null;
+      if (!isSpecial && (!winCfg || !winCfg.allowControl)) {
+        rejectUpgrade(socket, 'HTTP/1.1 403 Forbidden');
+        return;
+      }
     } else if (!isSpecial && screenId !== 'wall' && this.lockManager && !this.lockManager.isOwner(screenId, sessionId)) {
       rejectUpgrade(socket, 'HTTP/1.1 403 Forbidden');
       return;
@@ -277,12 +296,19 @@ class InputBridge {
     let buffer = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
     let lastHeartbeatAt = 0;
 
+    const killWsOversized = () => {
+      buffer = Buffer.alloc(0);
+      try {
+        if (!socket.destroyed && socket.writable) {
+          socket.write(encodeWsFrame(0x8, Buffer.from([0x03, 0xf1]))); // 1009 Too Big
+        }
+      } catch {}
+      try { socket.destroy(); } catch {}
+    };
+
     const processBuffer = () => {
       if (buffer.length > MAX_WS_BUFFER_BYTES) {
-        try {
-          if (socket.writable) socket.write(encodeWsFrame(0x8, Buffer.from([0x03, 0xf1]))); // 1009 Too Big
-        } catch {}
-        socket.end();
+        killWsOversized();
         return;
       }
 
@@ -302,10 +328,7 @@ class InputBridge {
           if (buffer.length < 10) return;
           const bigLen = buffer.readBigUInt64BE(2);
           if (bigLen > BigInt(MAX_WS_PAYLOAD_BYTES)) {
-            try {
-              if (socket.writable) socket.write(encodeWsFrame(0x8, Buffer.from([0x03, 0xf1])));
-            } catch {}
-            socket.end();
+            killWsOversized();
             return;
           }
           payloadLen = Number(bigLen);
@@ -313,10 +336,7 @@ class InputBridge {
         }
 
         if (payloadLen > MAX_WS_PAYLOAD_BYTES) {
-          try {
-            if (socket.writable) socket.write(encodeWsFrame(0x8, Buffer.from([0x03, 0xf1])));
-          } catch {}
-          socket.end();
+          killWsOversized();
           return;
         }
 
@@ -345,7 +365,7 @@ class InputBridge {
           }
         } else if (opcode === 0x1) {
           if (!isSpecial && screenId !== 'wall' && screenId !== 'mirror' && this.lockManager && !this.lockManager.isOwner(screenId, sessionId)) {
-            socket.end();
+            try { socket.destroy(); } catch {}
             return;
           }
           try {
@@ -359,6 +379,10 @@ class InputBridge {
     if (buffer.length > 0) processBuffer();
 
     socket.on('data', (chunk) => {
+      if (buffer.length + chunk.length > MAX_WS_BUFFER_BYTES) {
+        killWsOversized();
+        return;
+      }
       if (!isSpecial && screenId !== 'wall' && screenId !== 'mirror' && this.lockManager && sessionId) {
         const now = Date.now();
         if (now - lastHeartbeatAt >= HEARTBEAT_THROTTLE_MS) {
@@ -373,17 +397,10 @@ class InputBridge {
     const cleanup = () => {
       if (!this.clients.has(socket)) return;
       this.clients.delete(socket);
-      // Release any mouse button that may have been held when the client disconnected mid-drag
+      // Release any mouse button that may have been held when the client disconnected mid-drag.
+      // Do NOT prematurely release the 30s SessionLockManager lock on transient WS drops (R3-04):
+      // lock lifecycle is managed by /api/locks/:id/heartbeat TTL and /api/locks/release beacon.
       this.sendToAgent({ t: 'reset' });
-      if (!isSpecial && screenId !== 'wall' && screenId !== 'mirror' && this.lockManager && sessionId) {
-        const timer = setTimeout(() => {
-          this.releaseTimers.delete(timer);
-          if (!this.stopping && !this.hasActiveSession(screenId, sessionId)) {
-            this.lockManager.releaseBySession(sessionId, screenId);
-          }
-        }, 2000);
-        this.releaseTimers.add(timer);
-      }
     };
     socket.on('close', cleanup);
     socket.on('error', cleanup);

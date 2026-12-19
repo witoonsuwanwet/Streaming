@@ -143,3 +143,54 @@ func closeWinHandle(h uintptr) {
 	procCloseHandle := kernel32.NewProc("CloseHandle")
 	procCloseHandle.Call(h)
 }
+
+func TestOptimizeVddXmlBytesDisablesHighRamFlags(t *testing.T) {
+	sample := `<vdd_settings>
+	<colour><SDR10bit>true</SDR10bit><HDRPlus>true</HDRPlus></colour>
+	<iddcx><D3D12SwapChain>true</D3D12SwapChain><fp16_surface_support>true</fp16_surface_support></iddcx>
+</vdd_settings>`
+	out, changed := optimizeVddXmlBytes([]byte(sample))
+	if !changed {
+		t.Fatalf("expected changed=true")
+	}
+	s := string(out)
+	for _, want := range []string{
+		"<SDR10bit>false</SDR10bit>",
+		"<HDRPlus>false</HDRPlus>",
+		"<D3D12SwapChain>false</D3D12SwapChain>",
+		"<fp16_surface_support>false</fp16_surface_support>",
+	} {
+		if !containsStr(s, want) {
+			t.Fatalf("expected %s in optimized XML, got:\n%s", want, s)
+		}
+	}
+	// Second pass must be idempotent
+	_, changed2 := optimizeVddXmlBytes(out)
+	if changed2 {
+		t.Fatalf("second optimize pass must report changed=false")
+	}
+}
+
+func TestNativeEnumDisplaysAndStructSizes(t *testing.T) {
+	if sz := unsafe.Sizeof(MONITORINFOEXW{}); sz != 104 {
+		t.Fatalf("MONITORINFOEXW size = %d, want 104", sz)
+	}
+	if sz := unsafe.Sizeof(WINDOWPLACEMENT{}); sz != 44 {
+		t.Fatalf("WINDOWPLACEMENT size = %d, want 44", sz)
+	}
+	displays := listDisplaysNative()
+	t.Logf("listDisplaysNative returned %d display(s)", len(displays))
+	wins := listWindowsNative()
+	t.Logf("listWindowsNative returned %d window(s)", len(wins))
+}
+
+func containsStr(haystack, needle string) bool {
+	return len(needle) == 0 || (len(haystack) >= len(needle) && (func() bool {
+		for i := 0; i+len(needle) <= len(haystack); i++ {
+			if haystack[i:i+len(needle)] == needle {
+				return true
+			}
+		}
+		return false
+	})())
+}

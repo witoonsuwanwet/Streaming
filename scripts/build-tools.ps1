@@ -1,4 +1,4 @@
-# Compile all 4 native Windows Go helpers into bin\
+# Compile all 5 native Windows Go helpers into bin\
 # Requires Go 1.22+ (https://go.dev/dl/)
 $ErrorActionPreference = "Stop"
 
@@ -26,17 +26,20 @@ Write-Host "======================================================"
 Write-Host "  Building Native Go Helpers for LAN Extend TV..."
 Write-Host "======================================================"
 
-Write-Host "  [1/4] Building webrtc-engine.exe..."
+Write-Host "  [1/5] Building webrtc-engine.exe..."
 Invoke-GoBuild (Join-Path $RootDir "tools\webrtc-engine") (Join-Path $BinDir "webrtc-engine.exe") "."
 
-Write-Host "  [2/4] Building audio-capture.exe..."
+Write-Host "  [2/5] Building audio-capture.exe..."
 Invoke-GoBuild (Join-Path $RootDir "tools\audio-capture") (Join-Path $BinDir "audio-capture.exe") "main.go"
 
-Write-Host "  [3/4] Building input-agent.exe..."
+Write-Host "  [3/5] Building input-agent.exe..."
 Invoke-GoBuild (Join-Path $RootDir "tools\input-agent") (Join-Path $BinDir "input-agent.exe") "main.go"
 
-Write-Host "  [4/4] Building vdd-helper.exe..."
+Write-Host "  [4/5] Building vdd-helper.exe..."
 Invoke-GoBuild (Join-Path $RootDir "tools\vdd-helper") (Join-Path $BinDir "vdd-helper.exe") "main.go"
+
+Write-Host "  [5/5] Building wgc-capture.exe..."
+Invoke-GoBuild (Join-Path $RootDir "tools\wgc-capture") (Join-Path $BinDir "wgc-capture.exe") "main.go"
 
 Write-Host ""
 Write-Host "Done! All native Go helpers compiled into $BinDir"

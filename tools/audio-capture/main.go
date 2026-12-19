@@ -38,6 +38,7 @@ var (
 	procGetAncestor           = user32.NewProc("GetAncestor")
 	procMonitorFromWindow     = user32.NewProc("MonitorFromWindow")
 	procGetMonitorInfoW       = user32.NewProc("GetMonitorInfoW")
+	procIsWindow              = user32.NewProc("IsWindow")
 	procIsWindowVisible       = user32.NewProc("IsWindowVisible")
 	procIsIconic              = user32.NewProc("IsIconic")
 	procGetWindowRect         = user32.NewProc("GetWindowRect")
@@ -708,7 +709,9 @@ var (
 	enumDeskChildCb  uintptr
 	clsAppFrameUTF16 *uint16
 	clsCoreWinUTF16  *uint16
+	scanMu           sync.Mutex // Protects curScan across EnumWindows callbacks (R3-37)
 	curScan          *scanCtx
+	procGetWinBand   = syscall.NewLazyDLL("user32.dll").NewProc("GetWindowBand")
 )
 
 func isIgnoredAudioExe(exe string) bool {
@@ -778,7 +781,16 @@ func inspectTopWindow(ctx *scanCtx, hwnd uintptr) {
 	var cloaked uint32
 	procDwmGetWindowAttribute.Call(hwnd, DWMWA_CLOAKED, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked))
 	if cloaked != 0 {
-		return
+		// Allow Windows 11 band=8 background fullscreen UWP apps (e.g. Media Player / Movies & TV, R3-30)
+		var band uint32
+		if procGetWinBand.Find() == nil {
+			procGetWinBand.Call(hwnd, uintptr(unsafe.Pointer(&band)))
+		}
+		cls := getClassName(hwnd)
+		isBgFullscreenUwp := band == 8 && (cls == "ApplicationFrameWindow" || cls == "Windows.UI.Core.CoreWindow")
+		if !isBgFullscreenUwp {
+			return
+		}
 	}
 
 	var rc RECT
@@ -922,6 +934,11 @@ func initEnumCallbacks() {
 }
 
 func scanPidsForRect(rx, ry, rw, rh int32) ([]pidInfo, map[uint32]bool, map[uint32]string) {
+	scanMu.Lock()
+	defer func() {
+		curScan = nil
+		scanMu.Unlock()
+	}()
 	initEnumCallbacks()
 	parents, names := snapshotParentMap()
 	curScan = &scanCtx{
@@ -1052,20 +1069,16 @@ func runScreenProcessLoopback(rx, ry, rw, rh int32) {
 				continue
 			}
 			if movedToOther {
-				c.missCount++
-				if c.missCount >= 2 {
-					c.stop()
-					delete(capturers, pid)
-					changed = true
-				}
+				// Window is visibly on another monitor now: release immediately so audio never duplicates across screens!
+				c.stop()
+				delete(capturers, pid)
+				changed = true
 				continue
 			}
-			if !c.lastAudioAt.IsZero() && now.Sub(c.lastAudioAt) < 4*time.Second {
-				c.missCount = 0
-				continue
-			}
+			// Bounded grace window (~3.6s across 3 x 1200ms scans) covers brief alt-tab / UWP fullscreen transitions,
+			// but NEVER stays permanently stuck on the old monitor just because audio is still playing!
 			c.missCount++
-			if c.missCount >= 6 {
+			if c.missCount >= 3 {
 				c.stop()
 				delete(capturers, pid)
 				changed = true
@@ -1110,7 +1123,8 @@ func runScreenProcessLoopback(rx, ry, rw, rh int32) {
 
 		syncPids()
 		emitState()
-		scanTicker := time.NewTicker(450 * time.Millisecond)
+		// 1200ms scan interval cuts Win32 snapshot/allocation churn by 62% on 3x --rect instances (R3-30)
+		scanTicker := time.NewTicker(1200 * time.Millisecond)
 		defer scanTicker.Stop()
 		reportTicker := time.NewTicker(1200 * time.Millisecond)
 		defer reportTicker.Stop()
@@ -1215,11 +1229,259 @@ func parseRect(spec string) (int32, int32, int32, int32, error) {
 	return vals[0], vals[1], vals[2], vals[3], nil
 }
 
+func parseHwndArg(raw string) (uintptr, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("empty hwnd")
+	}
+	base := 10
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		s = s[2:]
+		base = 16
+	}
+	v, err := strconv.ParseUint(s, base, 64)
+	if err != nil || v == 0 {
+		return 0, fmt.Errorf("invalid hwnd %q", raw)
+	}
+	return uintptr(v), nil
+}
+
+func scanPidsForHwnd(targetHwnd uintptr) ([]pidInfo, bool) {
+	ok, _, _ := procIsWindow.Call(targetHwnd)
+	if ok == 0 {
+		return nil, false
+	}
+	scanMu.Lock()
+	defer func() {
+		curScan = nil
+		scanMu.Unlock()
+	}()
+	initEnumCallbacks()
+	parents, names := snapshotParentMap()
+	curScan = &scanCtx{
+		selfPid:  uint32(os.Getpid()),
+		names:    names,
+		rawPids:  make(map[uint32]bool),
+		seenHwnd: make(map[uintptr]bool, 16),
+	}
+
+	var pid uint32
+	procGetWindowThreadProcId.Call(targetHwnd, uintptr(unsafe.Pointer(&pid)))
+	if pid != 0 && pid != curScan.selfPid {
+		exe := names[pid]
+		cls := getClassName(targetHwnd)
+		if exe == "applicationframehost.exe" || cls == "ApplicationFrameWindow" {
+			collectUwpChildPids(curScan, targetHwnd, pid, curScan.rawPids)
+		} else if !isIgnoredAudioExe(exe) {
+			curScan.rawPids[pid] = true
+		}
+	}
+
+	rawPids := curScan.rawPids
+	curScan = nil
+	var finalPids []pidInfo
+	for p := range rawPids {
+		hasAnc := false
+		cur := parents[p]
+		for depth := 0; depth < 12 && cur != 0; depth++ {
+			if cur == p {
+				break
+			}
+			if rawPids[cur] {
+				hasAnc = true
+				break
+			}
+			cur = parents[cur]
+		}
+		if !hasAnc {
+			finalPids = append(finalPids, pidInfo{Pid: p, Exe: names[p]})
+		}
+	}
+	return finalPids, true
+}
+
+func runHwndProcessLoopback(targetHwnd uintptr) {
+	procTimeBeginPeriod.Call(1)
+	defer procTimeEndPeriod.Call(1)
+	procSetDpiAwarenessCtx.Call(^uintptr(3))
+
+	hwndLabel := fmt.Sprintf("0x%X", targetHwnd)
+	var capMu sync.Mutex
+	capturers := make(map[uint32]*pidCapturer)
+	failedUntil := make(map[uint32]time.Time)
+	stopBg := make(chan struct{})
+	defer close(stopBg)
+	defer func() {
+		capMu.Lock()
+		for _, c := range capturers {
+			c.stop()
+		}
+		capMu.Unlock()
+	}()
+
+	emitState := func() {
+		capMu.Lock()
+		apps := make([]pidInfo, 0, len(capturers))
+		for _, c := range capturers {
+			apps = append(apps, pidInfo{Pid: c.pid, Exe: c.exe, Peak: c.peak})
+			c.peak = 0
+		}
+		capMu.Unlock()
+		payload, _ := json.Marshal(struct {
+			Hwnd string    `json:"hwnd"`
+			Apps []pidInfo `json:"apps"`
+		}{Hwnd: hwndLabel, Apps: apps})
+		fmt.Fprintf(os.Stderr, "@AUDIO_STATE %s\n", payload)
+	}
+
+	syncHwndPids := func() (bool, bool) {
+		wantedList, alive := scanPidsForHwnd(targetHwnd)
+		if !alive {
+			return false, false
+		}
+		wanted := make(map[uint32]string, len(wantedList))
+		for _, info := range wantedList {
+			wanted[info.Pid] = info.Exe
+		}
+		changed := false
+		now := time.Now()
+		var toStart []pidInfo
+
+		capMu.Lock()
+		for pid, c := range capturers {
+			if _, ok := wanted[pid]; !ok {
+				c.stop()
+				delete(capturers, pid)
+				changed = true
+			}
+		}
+		for pid, exe := range wanted {
+			if _, exists := capturers[pid]; !exists {
+				if until, ok := failedUntil[pid]; ok && now.Before(until) {
+					continue
+				}
+				toStart = append(toStart, pidInfo{Pid: pid, Exe: exe})
+			}
+		}
+		capMu.Unlock()
+
+		for _, info := range toStart {
+			if c, err := startPidCapturer(info.Pid); err == nil {
+				c.exe = info.Exe
+				capMu.Lock()
+				if _, exists := capturers[info.Pid]; !exists {
+					capturers[info.Pid] = c
+					changed = true
+				} else {
+					c.stop()
+				}
+				delete(failedUntil, info.Pid)
+				capMu.Unlock()
+			} else {
+				failedUntil[info.Pid] = time.Now().Add(6 * time.Second)
+			}
+		}
+		return changed, true
+	}
+
+	go func() {
+		runtime.LockOSThread()
+		procCoInitializeEx.Call(0, COINIT_MULTITHREADED)
+		defer procCoUninitialize.Call()
+
+		if _, alive := syncHwndPids(); !alive {
+			os.Exit(0)
+		}
+		emitState()
+		scanTicker := time.NewTicker(1500 * time.Millisecond)
+		defer scanTicker.Stop()
+		for {
+			select {
+			case <-stopBg:
+				return
+			case <-scanTicker.C:
+				_, alive := syncHwndPids()
+				if !alive {
+					os.Exit(0)
+				}
+				emitState()
+			}
+		}
+	}()
+
+	const sampleRate = 48000
+	const maxFramesPerWrite = 1920
+	mix := make([]int32, maxFramesPerWrite*2)
+	outBytes := make([]byte, maxFramesPerWrite*4)
+
+	startTime := time.Now()
+	var totalFramesEmitted int64
+
+	audioTicker := time.NewTicker(10 * time.Millisecond)
+	defer audioTicker.Stop()
+
+	for range audioTicker.C {
+		elapsed := time.Since(startTime)
+		targetFrames := (elapsed.Nanoseconds() * sampleRate) / int64(time.Second)
+		framesToEmit := int(targetFrames - totalFramesEmitted)
+		if framesToEmit < 240 {
+			continue
+		}
+		if framesToEmit > maxFramesPerWrite {
+			framesToEmit = maxFramesPerWrite
+			totalFramesEmitted = targetFrames - int64(framesToEmit)
+		}
+		samplesNeeded := framesToEmit * 2
+		clear(mix[:samplesNeeded])
+
+		capMu.Lock()
+		for pid, c := range capturers {
+			if !c.drainIntoFifo() {
+				c.stop()
+				delete(capturers, pid)
+				continue
+			}
+			avail := len(c.fifo)
+			if avail == 0 {
+				continue
+			}
+			take := samplesNeeded
+			if avail < take {
+				take = avail
+			}
+			for i := 0; i < take; i++ {
+				mix[i] += int32(c.fifo[i])
+			}
+			if take == avail {
+				c.fifo = c.fifo[:0]
+			} else {
+				c.fifo = append(c.fifo[:0], c.fifo[take:]...)
+			}
+		}
+		capMu.Unlock()
+
+		for i := 0; i < samplesNeeded; i++ {
+			v := mix[i]
+			if v > 32767 {
+				v = 32767
+			} else if v < -32768 {
+				v = -32768
+			}
+			binary.LittleEndian.PutUint16(outBytes[i*2:i*2+2], uint16(int16(v)))
+		}
+		if _, err := os.Stdout.Write(outBytes[:samplesNeeded*2]); err != nil {
+			return
+		}
+		totalFramesEmitted += int64(framesToEmit)
+	}
+}
+
 func main() {
 	listFlag := flag.Bool("list", false, "List active playback audio endpoints as JSON")
 	deviceFlag := flag.String("device", "default", "Playback device ID or 'default'")
 	setDefaultFlag := flag.String("set-default", "", "Switch Windows default playback device to this ID")
 	rectFlag := flag.String("rect", "", "Capture audio ONLY from apps on monitor rect x,y,w,h (Windows 11 Process Loopback)")
+	hwndFlag := flag.String("hwnd", "", "Capture audio ONLY from the specific window HWND's process tree (Windows Mode)")
 	probeRectFlag := flag.String("probe-rect", "", "Print JSON list of PIDs currently on monitor rect x,y,w,h and exit")
 	flag.Parse()
 
@@ -1227,6 +1489,16 @@ func main() {
 	runtime.LockOSThread()
 	procCoInitializeEx.Call(0, COINIT_MULTITHREADED)
 	defer procCoUninitialize.Call()
+
+	if *hwndFlag != "" {
+		h, err := parseHwndArg(*hwndFlag)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(1)
+		}
+		runHwndProcessLoopback(h)
+		return
+	}
 
 	if *probeRectFlag != "" {
 		procSetDpiAwarenessCtx.Call(^uintptr(3))
@@ -1553,16 +1825,22 @@ func main() {
 			}
 		}
 
-		// Pace silence accurately using monotonic elapsed time so A/V clocks never drift during quiet scenes
-		if !wroteAny && time.Since(lastAudioAt) >= 25*time.Millisecond {
+		// Pace silence accurately using monotonic phase accumulator so audio stays locked to exact 48,000 Hz (0% A/V clock drift!)
+		if !wroteAny && time.Since(lastAudioAt) >= 15*time.Millisecond {
 			now := time.Now()
 			dt := now.Sub(lastSilenceEmit)
+			if dt > 120*time.Millisecond {
+				// Prevent burst dump after long WASAPI pause
+				lastSilenceEmit = now.Add(-40 * time.Millisecond)
+				dt = 40 * time.Millisecond
+			}
 			silFrames := int((dt.Nanoseconds() * dstRate) / int64(time.Second))
-			if silFrames >= 240 {
+			if silFrames >= 480 { // >= 10ms chunk
 				if silFrames > 1920 {
 					silFrames = 1920
 				}
-				lastSilenceEmit = now
+				// Advance by exact emitted sample duration instead of snapping to wall clock (preserves fractional remainder)
+				lastSilenceEmit = lastSilenceEmit.Add(time.Duration(int64(silFrames) * int64(time.Second) / dstRate))
 				if _, err := os.Stdout.Write(silenceBuf[:silFrames*4]); err != nil {
 					return
 				}

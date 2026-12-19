@@ -154,11 +154,12 @@ function classifyHardware(gpus = [], availableEncoders = []) {
  * while keeping crisp 1080p text, and motion caps strictly under bitrateKbps so
  * 3-4 simultaneous Extend TVs never saturate crowded event Wi-Fi/Hotspot airspace.
  */
-function computeAutoStreamProfile({ hardware, networkType = 'wifi', nativeWidth = 1920, nativeHeight = 1080, activeViewers = 1 }) {
+function computeAutoStreamProfile({ hardware, networkType = 'wifi', nativeWidth = 1920, nativeHeight = 1080, activeViewers = 1, videoCodec = 'h264' }) {
   const n = Math.max(1, activeViewers);
   const tier = hardware ? hardware.tier : 'standard';
   const nw = Math.max(64, Number(nativeWidth) || 1920);
   const nh = Math.max(64, Number(nativeHeight) || 1080);
+  const isHevc = videoCodec === 'hevc' || videoCodec === 'h265';
 
   // Proportionally scale down to fit within maxW x maxH (or swapped for portrait displays) without upscaling or distorting aspect ratio
   const capRes = (maxW, maxH) => {
@@ -177,29 +178,29 @@ function computeAutoStreamProfile({ hardware, networkType = 'wifi', nativeWidth 
   let prof;
   if (tier === 'ultra') {
     if (n === 1) prof = { ...capRes(3840, 2160), fps: 60, bitrateKbps: isLan ? 24000 : 14000 };
-    else if (n === 2) prof = { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 14000 : 8000 };
-    else prof = { ...capRes(isLan ? 2560 : 1920, isLan ? 1440 : 1080), fps: 60, bitrateKbps: isLan ? 10000 : 4000 };
+    else if (n === 2) prof = { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 14000 : 8500 };
+    else prof = { ...capRes(isLan ? 2560 : 1920, isLan ? 1440 : 1080), fps: 60, bitrateKbps: isLan ? 10000 : 5500 };
   } else if (tier === 'high') {
-    if (n === 1) prof = { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 12000 : 8000 };
-    else if (n === 2) prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 8000 : 5500 };
-    else prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 6000 : 3500 };
+    if (n === 1) prof = { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 12000 : 8500 };
+    else if (n === 2) prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 8000 : 6000 };
+    else prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 6500 : 5000 };
   } else if (tier === 'standard') {
-    if (n === 1) prof = { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 10000 : 6500 };
-    else if (n === 2) prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 6000 : 4500 };
-    else prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 4500 : 3200 };
+    if (n === 1) prof = { ...capRes(2560, 1440), fps: 60, bitrateKbps: isLan ? 10000 : 7000 };
+    else if (n === 2) prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 6500 : 5500 };
+    else prof = { ...capRes(1920, 1080), fps: 60, bitrateKbps: isLan ? 5500 : 4500 };
   } else {
     // Eco (CPU software only)
-    if (n >= 2) prof = { ...capRes(1280, 720), fps: 60, bitrateKbps: 2400 };
-    else prof = { ...capRes(1280, 720), fps: 60, bitrateKbps: 3200 };
+    if (n >= 2) prof = { ...capRes(1280, 720), fps: 60, bitrateKbps: 2600 };
+    else prof = { ...capRes(1280, 720), fps: 60, bitrateKbps: 3500 };
   }
 
-  // Crowded Event mode: keep silky 1080p60 with Capped-CQ VBR (static slides drop to ~200-450 kbps, motion strictly capped!)
+  // Crowded Event mode: keep silky 1080p60 (or 1440p60 on single HEVC stream) with Capped-CQ VBR!
   if (networkType === 'event') {
     const evBudget = n >= 3
-      ? { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 2200 }
-      : n === 2
       ? { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 2600 }
-      : { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 3200 };
+      : n === 2
+      ? { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 3200 }
+      : { maxW: isHevc ? 2560 : 1920, maxH: isHevc ? 1440 : 1080, fps: 60, bitrateKbps: 4000 };
     const evRes = capRes(evBudget.maxW, evBudget.maxH);
     if (prof.width * prof.height > evRes.width * evRes.height) {
       prof.width = evRes.width;
@@ -210,13 +211,13 @@ function computeAutoStreamProfile({ hardware, networkType = 'wifi', nativeWidth 
     return prof;
   }
 
-  // Clamp against Hotspot / PC SoftAP budget: keep sharp 1080p60 with Capped-CQ VBR!
+  // Clamp against Hotspot / PC SoftAP budget: keep sharp 1080p60 (or 1440p60 on single HEVC stream) with Capped-CQ VBR!
   if (networkType === 'hotspot') {
     const hsBudget = n >= 3
-      ? { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 2400 }
+      ? { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 2800 }
       : n === 2
-      ? { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 3200 }
-      : { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 4200 };
+      ? { maxW: 1920, maxH: 1080, fps: 60, bitrateKbps: 3600 }
+      : { maxW: isHevc ? 2560 : 1920, maxH: isHevc ? 1440 : 1080, fps: 60, bitrateKbps: 4500 };
     const hsRes = capRes(hsBudget.maxW, hsBudget.maxH);
     if (prof.width * prof.height > hsRes.width * hsRes.height) {
       prof.width = hsRes.width;

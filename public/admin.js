@@ -29,6 +29,7 @@
 
   const hwProfileBar = document.getElementById('hw-profile-bar');
   const selEncoder = document.getElementById('sel-encoder');
+  const selVideoCodec = document.getElementById('sel-video-codec');
   const selProfile = document.getElementById('sel-profile');
   const selNetMode = document.getElementById('sel-net-mode');
   const chkAutoQuality = document.getElementById('chk-auto-quality');
@@ -220,7 +221,12 @@
       Object.entries(tabPanels).forEach(([k, el]) => {
         if (el) el.classList.toggle('hidden', k !== target);
       });
-      if (target === 'cast') refreshWindowsList(false);
+      if (target === 'cast') {
+        refreshWindowsList(false);
+        if (lastState) {
+          renderCastLists(lastState.browserTvs, lastState.discoveredTvs, lastState.screens, lastState.runtimeMode);
+        }
+      }
     });
   });
 
@@ -267,6 +273,7 @@
   // ===== Cast Lists (Cast Tab) =====
   let lastBrowserTvSig = '';
   let lastLanTvSig = '';
+  const tvStandbyTouchAt = new Map();
   function renderCastLists(browserTvs, discoveredTvs, screens, runtimeMode = 'extend') {
     const totalTvs = (browserTvs ? browserTvs.length : 0) + (discoveredTvs ? discoveredTvs.length : 0);
     tabTvCount.textContent = String(totalTvs);
@@ -275,20 +282,43 @@
     const screenList = Array.isArray(screens) ? screens : [];
 
     if (browserTvList) {
+      const winChans = (lastState && lastState.windowChannels) || [];
+      const resolveTvStandby = (tv) => {
+        if (tv.deviceStandby) return true;
+        if (!tv.currentScreen) return false;
+        if (tv.currentScreen === 'mirror') return Boolean(dupCfg && dupCfg.standby);
+        const wc = winChans.find((w) => w.id === tv.currentScreen);
+        if (wc) return Boolean(wc.standby);
+        const sc = screenList.find((s) => s.id === tv.currentScreen);
+        return Boolean(sc && sc.standby);
+      };
+      const hasRecentTouch = (browserTvs || []).some(
+        (tv) => Date.now() - (tvStandbyTouchAt.get(tv.sessionId) || 0) < 900
+      );
       const bSig = JSON.stringify([
         runtimeMode,
-        screenList.map((s) => [s.id, formatSourceSummary(s, displays)]),
-        dupCfg ? formatSourceSummary(dupCfg, displays) : '',
-        (browserTvs || []).map((tv) => [tv.sessionId, tv.deviceLabel, tv.ip, tv.currentScreen || '']),
+        screenList.map((s) => [s.id, formatSourceSummary(s, displays), Boolean(s.standby)]),
+        runtimeMode === 'windows' ? winChans.map((w) => [w.id, w.windowProcess, w.windowTitle, Boolean(w.standby)]) : [],
+        dupCfg ? [formatSourceSummary(dupCfg, displays), Boolean(dupCfg.standby)] : '',
+        (browserTvs || []).map((tv) => [tv.sessionId, tv.deviceLabel, tv.ip, tv.currentScreen || '', resolveTvStandby(tv)]),
       ]);
-      if (bSig !== lastBrowserTvSig) {
+      if (bSig !== lastBrowserTvSig && !hasRecentTouch) {
         lastBrowserTvSig = bSig;
         if (!browserTvs || browserTvs.length === 0) {
           browserTvList.innerHTML = '<div class="empty-state">ยังไม่มีทีวีเปิดหน้าเว็บ (เมื่อทีวีเปิดลิงก์หลักจะปรากฏที่นี่ทันที)</div>';
         } else {
           browserTvList.innerHTML = browserTvs
             .map((tv) => {
-              const extBtns = runtimeMode === 'duplicate'
+              const isStandby = resolveTvStandby(tv);
+              const extBtns = runtimeMode === 'windows'
+                ? winChans
+                    .slice(0, 8)
+                    .map((w) => {
+                      const lbl = `${(w.windowProcess || 'APP').replace(/\.exe$/i, '').slice(0, 10)}: ${(w.windowTitle || '').slice(0, 14)}`;
+                      return `<button class="btn sm push-cast-btn ${tv.currentScreen === w.id ? 'primary' : 'ghost'}" data-sid="${escapeHtml(tv.sessionId)}" data-screen="${escapeHtml(w.id)}" title="${escapeHtml(w.windowTitle || w.id)}">${escapeHtml(lbl)}</button>`;
+                    })
+                    .join('')
+                : runtimeMode === 'duplicate'
                 ? ''
                 : screenList
                     .map((s) => {
@@ -297,26 +327,44 @@
                     })
                     .join('');
               const dupTip = formatSourceSummary(dupCfg, displays);
-              const dupBtn = `<button class="btn sm push-cast-btn ${tv.currentScreen === 'mirror' ? 'primary' : 'ghost'}" data-sid="${escapeHtml(tv.sessionId)}" data-screen="mirror" title="${escapeHtml(dupTip)}">Duplicate</button>`;
+              const dupBtn = runtimeMode === 'windows'
+                ? ''
+                : `<button class="btn sm push-cast-btn ${tv.currentScreen === 'mirror' ? 'primary' : 'ghost'}" data-sid="${escapeHtml(tv.sessionId)}" data-screen="mirror" title="${escapeHtml(dupTip)}">Duplicate</button>`;
+              const curWin = winChans.find((w) => w.id === tv.currentScreen);
               const curCfg = tv.currentScreen === 'mirror'
                 ? dupCfg
                 : screenList.find((s) => s.id === tv.currentScreen);
               const curSrcNote = curCfg ? ` · ${formatSourceSummary(curCfg, displays)}` : '';
-              const curLabel = tv.currentScreen === 'mirror'
+              const baseLabel = curWin
+                ? `กำลังเปิด [${curWin.windowProcess}] ${curWin.windowTitle}`
+                : tv.currentScreen === 'mirror'
                 ? `กำลังเปิด DUPLICATE${curSrcNote}`
                 : tv.currentScreen
                 ? `กำลังเปิด ${tv.currentScreen.toUpperCase()}${curSrcNote}`
                 : 'สแตนด์บาย';
+              const curLabel = isStandby
+                ? (tv.currentScreen ? `พักหน้าจออยู่ · ${baseLabel}` : 'กำลังพักหน้าจอ (Logo)')
+                : baseLabel;
               return `
-              <div class="list-item">
+              <div class="list-item ${isStandby ? 'is-standby-holding' : ''}">
                 <div class="list-item-row">
                   <strong>${escapeHtml(tv.deviceLabel)} <span class="mono muted">${escapeHtml(tv.ip)}</span></strong>
-                  <span class="muted" style="max-width:55%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(curLabel)}">${escapeHtml(curLabel)}</span>
+                  <span class="${isStandby ? 'tv-standby-status' : 'muted'}" style="max-width:55%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(curLabel)}">${escapeHtml(curLabel)}</span>
                 </div>
                 <div class="btn-row">
-                  <button class="btn sm primary open-cast-picker-btn" data-kind="browser" data-sid="${escapeHtml(tv.sessionId)}" data-label="${escapeHtml(tv.deviceLabel)} (${escapeHtml(tv.ip)})" data-cur="${escapeHtml(tv.currentScreen || '')}">เลือกจอ / หน้าต่างที่จะ Cast</button>
+                  ${runtimeMode === 'windows' ? '' : `<button class="btn sm primary open-cast-picker-btn" data-kind="browser" data-sid="${escapeHtml(tv.sessionId)}" data-label="${escapeHtml(tv.deviceLabel)} (${escapeHtml(tv.ip)})" data-cur="${escapeHtml(tv.currentScreen || '')}">เลือกจอ / หน้าต่างที่จะ Cast</button>`}
                   ${dupBtn}
                   ${extBtns}
+                  <label class="standby-toggle-pill ${isStandby ? 'is-standby' : ''}" title="${isStandby ? 'กำลังพักหน้าจอ Logo — กดสลับเพื่อกลับไปแสดงผลปกติ' : 'กดสลับเพื่อพักหน้าจอ TV เครื่องนี้เป็นหน้าจอโลโก้ทันที'}">
+                    <span class="standby-toggle-label">
+                      ${STANDBY_ICON_SVG}
+                      <span class="tv-standby-txt">${isStandby ? 'พักจออยู่' : 'พักหน้าจอ'}</span>
+                    </span>
+                    <span class="switch switch-standby">
+                      <input type="checkbox" class="tv-standby-chk" data-sid="${escapeHtml(tv.sessionId)}" data-label="${escapeHtml(tv.deviceLabel)} (${escapeHtml(tv.ip)})" aria-label="สลับพักหน้าจอ ${escapeHtml(tv.deviceLabel)}" ${isStandby ? 'checked' : ''}>
+                      <span></span>
+                    </span>
+                  </label>
                   <button class="btn sm danger-ghost push-cast-btn" data-sid="${escapeHtml(tv.sessionId)}" data-screen="">หยุด</button>
                 </div>
               </div>`;
@@ -331,6 +379,50 @@
                 label: btn.dataset.label,
                 currentScreen: btn.dataset.cur || '',
               });
+            });
+          });
+
+          browserTvList.querySelectorAll('.tv-standby-chk').forEach((chk) => {
+            chk.addEventListener('change', async () => {
+              const sid = chk.dataset.sid;
+              const label = chk.dataset.label || 'TV';
+              const nextStandby = Boolean(chk.checked);
+              const pill = chk.closest('.standby-toggle-pill');
+              const txtEl = pill ? pill.querySelector('.tv-standby-txt') : null;
+              const itemEl = chk.closest('.list-item');
+
+              tvStandbyTouchAt.set(sid, Date.now());
+              if (pill) pill.classList.toggle('is-standby', nextStandby);
+              if (txtEl) txtEl.textContent = nextStandby ? 'พักจออยู่' : 'พักหน้าจอ';
+              if (itemEl) itemEl.classList.toggle('is-standby-holding', nextStandby);
+
+              const res = await apiPost('/api/tvs/standby', {
+                sessionId: sid,
+                standby: nextStandby,
+              });
+              tvStandbyTouchAt.delete(sid);
+
+              if (res.ok) {
+                if (res.screens) applyLocalControlSnapshot(res.screens);
+                if (lastState && Array.isArray(res.browserTvs)) {
+                  lastState.browserTvs = res.browserTvs;
+                }
+                lastBrowserTvSig = '';
+                renderCastLists(
+                  (res.browserTvs || (lastState && lastState.browserTvs) || []),
+                  (lastState && lastState.discoveredTvs) || [],
+                  (lastState && lastState.screens) || [],
+                  (lastState && lastState.runtimeMode) || 'extend'
+                );
+                toast(nextStandby ? `เปิดพักหน้าจอ ${label} (Logo) แล้ว` : `ปิดพักหน้าจอ ${label} แล้ว`);
+              } else {
+                chk.checked = !nextStandby;
+                if (pill) pill.classList.toggle('is-standby', !nextStandby);
+                if (txtEl) txtEl.textContent = !nextStandby ? 'พักจออยู่' : 'พักหน้าจอ';
+                if (itemEl) itemEl.classList.toggle('is-standby-holding', !nextStandby);
+                toast(res.error || 'สลับพักหน้าจอไม่สำเร็จ', true);
+                refreshStatus(true);
+              }
             });
           });
 
@@ -822,11 +914,22 @@
   function getScreenConfigById(screenId) {
     if (!lastState) return null;
     if (screenId === 'mirror') return lastState.duplicate || null;
+    if (typeof screenId === 'string' && /^win_[0-9a-f]+$/i.test(screenId)) {
+      return (lastState.windowChannels || []).find((x) => x.id === screenId) || null;
+    }
     return (lastState.screens || []).find((x) => x.id === screenId) || null;
   }
 
   function screenDisplayName(screenId) {
-    return screenId === 'mirror' ? 'DUPLICATE' : screenId.toUpperCase();
+    if (screenId === 'mirror') return 'DUPLICATE';
+    if (typeof screenId === 'string' && /^win_[0-9a-f]+$/i.test(screenId)) {
+      const wc = getScreenConfigById(screenId);
+      if (wc) {
+        const proc = wc.windowProcess ? `[${wc.windowProcess}] ` : '';
+        return `${proc}${wc.windowTitle || wc.name || screenId.toUpperCase()}`;
+      }
+    }
+    return screenId.toUpperCase();
   }
 
   function syncScreenControlUi(screenId, cfg, force = false) {
@@ -893,6 +996,12 @@
       if (controlMap[s.id]) {
         Object.assign(s, controlMap[s.id]);
         syncScreenControlUi(s.id, s, true);
+      }
+    });
+    (lastState.windowChannels || []).forEach((wc) => {
+      if (controlMap[wc.id]) {
+        Object.assign(wc, controlMap[wc.id]);
+        syncScreenControlUi(wc.id, wc, true);
       }
     });
     updateConferenceSummary(lastState);
@@ -1147,7 +1256,7 @@
             </div>
             <div class="field-row">
               <span class="field-label">Bitrate (kbps)</span>
-              <input class="input mono" type="number" id="br-${s.id}" min="1500" max="40000" step="500" value="${s.bitrateKbps}">
+              <input class="input mono" type="number" id="br-${s.id}" min="500" max="50000" step="500" value="${s.bitrateKbps}">
             </div>
             <div class="card-actions">
               <button class="btn sm primary" id="btn-apply-${s.id}">บันทึกค่าจอนี้</button>
@@ -1403,9 +1512,7 @@
       const data = await res.json();
       if (mySeq !== statusPollSeq) return;
       lastState = data;
-      if (Array.isArray(data.windows) && data.windows.length > 0) {
-        cachedWindows = data.windows;
-      } else if (Array.isArray(data.windows) && cachedWindows.length === 0) {
+      if (Array.isArray(data.windows)) {
         cachedWindows = data.windows;
       }
 
@@ -1472,6 +1579,7 @@
         }
       }
       if (document.activeElement !== selEncoder) selEncoder.value = data.encoder.configured || 'auto';
+      if (selVideoCodec && document.activeElement !== selVideoCodec) selVideoCodec.value = data.videoCodec || 'h264';
       if (document.activeElement !== selProfile) selProfile.value = data.h264Profile || 'high';
       if (document.activeElement !== selNetMode) selNetMode.value = data.networkMode || 'auto';
       if (document.activeElement !== chkAutoQuality) chkAutoQuality.checked = data.autoQuality !== false;
@@ -1486,6 +1594,7 @@
       renderDisplays(data.displays);
       renderCastLists(data.browserTvs, data.discoveredTvs, data.screens, data.runtimeMode);
       updateDuplicateCard(data);
+      updateWindowChannelsSection(data);
       updateConferenceSummary(data);
       updateStandbyConfigUi(data.standby);
       updateTunnelUi(data.tunnel);
@@ -1503,10 +1612,18 @@
     }
   }
 
-  // ===== Duplicate Broadcast Card & Runtime Mode Controls =====
+  // ===== Duplicate Broadcast Card, Windows Mode Section & Runtime Mode Controls =====
   const btnModeExtend = document.getElementById('btn-mode-extend');
   const btnModeDup = document.getElementById('btn-mode-dup');
+  const btnModeWindows = document.getElementById('btn-mode-windows');
+  const dupCardEl = document.getElementById('dup-card');
+  const windowsSection = document.getElementById('windows-section');
+  const windowChannelsGrid = document.getElementById('window-channels-grid');
+  const btnWinModeRefresh = document.getElementById('btn-winmode-refresh');
+  const btnWinModeBrowser = document.getElementById('btn-winmode-browser');
   const extendSection = document.getElementById('extend-section');
+  let renderedWinChannelsSig = '';
+  let winModeThumbTick = 0;
   const dupStatus = document.getElementById('dup-status');
   const dupMetrics = document.getElementById('dup-metrics');
   const dupErr = document.getElementById('dup-err');
@@ -1532,9 +1649,16 @@
     const mode = data.runtimeMode || 'extend';
     if (btnModeExtend) btnModeExtend.className = `btn sm ${mode === 'extend' ? 'primary' : 'ghost'}`;
     if (btnModeDup) btnModeDup.className = `btn sm ${mode === 'duplicate' ? 'primary' : 'ghost'}`;
-    if (extendSection) extendSection.classList.toggle('hidden', mode === 'duplicate');
+    if (btnModeWindows) btnModeWindows.className = `btn sm ${mode === 'windows' ? 'primary' : 'ghost'}`;
+    if (dupCardEl) dupCardEl.classList.toggle('hidden', mode === 'windows');
+    if (windowsSection) windowsSection.classList.toggle('hidden', mode !== 'windows');
+    if (extendSection) extendSection.classList.toggle('hidden', mode !== 'extend');
     if (tabScreenCount) {
-      tabScreenCount.textContent = mode === 'duplicate' ? 'DUP' : String((data.screens || []).length);
+      tabScreenCount.textContent = mode === 'windows'
+        ? String((data.windowChannels || []).length)
+        : mode === 'duplicate'
+        ? 'DUP'
+        : String((data.screens || []).length);
     }
 
     const dup = data.duplicate;
@@ -1564,7 +1688,7 @@
       if (document.activeElement !== dupWin) dupWin.value = dup.windowHwnd || '';
     }
     if (dupCap && document.activeElement !== dupCap) dupCap.value = dup.captureMode || 'auto';
-    if (dupAudio && document.activeElement !== dupAudio) dupAudio.value = dup.audioMode || 'system';
+    if (dupAudio && document.activeElement !== dupAudio) dupAudio.value = dup.audioMode || 'display';
     if (dupAllowCtrl && document.activeElement !== dupAllowCtrl) dupAllowCtrl.checked = Boolean(dup.allowControl);
     if (dupRes && document.activeElement !== dupRes) ensureResolutionOption(dupRes, dup.width || 1920, dup.height || 1080);
     if (dupFps && document.activeElement !== dupFps) dupFps.value = String(dup.fps || 60);
@@ -1651,13 +1775,211 @@
   let lastStandbyLogoKey = '';
   let standbyAllTouchAt = 0;
 
+  function updateWindowChannelsSection(data) {
+    if (!windowChannelsGrid || !data) return;
+    const mode = data.runtimeMode || 'extend';
+    if (mode !== 'windows') return;
+
+    const list = Array.isArray(data.windowChannels) ? data.windowChannels : [];
+    const sig = list.map((w) => w.id).join(',');
+    if (sig !== renderedWinChannelsSig) {
+      renderedWinChannelsSig = sig;
+      if (list.length === 0) {
+        windowChannelsGrid.innerHTML =
+          '<div class="card empty-state" style="grid-column:1/-1;">ยังไม่พบหน้าต่างโปรแกรมที่เปิดอยู่ — เปิดโปรแกรมใดๆ บนเครื่องหลัก (เช่น Chrome, PowerPoint, VLC, PDF) แล้วจะปรากฏทั้งที่นี่และบนหน้าเว็บ TV อัตโนมัติ</div>';
+        return;
+      }
+      windowChannelsGrid.innerHTML = list
+        .map((wc) => {
+          const procTag = String(wc.windowProcess || 'APP').replace(/\.exe$/i, '').toUpperCase();
+          return `
+          <article class="screen-card" data-screen="${escapeHtml(wc.id)}">
+            <div class="screen-head">
+              <div class="screen-id-group" style="min-width:0;overflow:hidden;">
+                <span class="screen-title" style="white-space:nowrap;">${escapeHtml(procTag)}</span>
+                <span class="muted" id="wtitle-${escapeHtml(wc.id)}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(wc.windowTitle || wc.name)}">${escapeHtml(wc.windowTitle || wc.name)}</span>
+              </div>
+              <span class="state-pill" id="wstatus-${escapeHtml(wc.id)}"><i class="dot"></i><span>...</span></span>
+            </div>
+
+            <div class="screen-meta-bar mono" id="wmetrics-${escapeHtml(wc.id)}" style="margin-top:8px;">กำลังโหลด...</div>
+            <div id="werr-${escapeHtml(wc.id)}" class="error-box hidden" style="margin-top:8px;"></div>
+
+            <div class="win-mini-preview-row" style="margin-top:10px;display:flex;gap:10px;align-items:center;">
+              <div style="width:124px;height:70px;border-radius:7px;overflow:hidden;background:#070709;border:1px solid var(--border);flex-shrink:0;display:flex;align-items:center;justify-content:center;position:relative;">
+                <img id="wthumb-${escapeHtml(wc.id)}" alt="" style="width:100%;height:100%;object-fit:contain;display:none;">
+                <span id="wthumb-ph-${escapeHtml(wc.id)}" class="muted mono" style="font-size:11px;">${escapeHtml(procTag)}</span>
+              </div>
+              <div style="min-width:0;flex:1;display:flex;flex-direction:column;gap:4px;">
+                <div id="wviewers-${escapeHtml(wc.id)}" style="font-size:12.5px;">พร้อมแสดงบนหน้าเว็บ TV</div>
+                <div id="waudio-${escapeHtml(wc.id)}" class="muted" style="font-size:11.5px;">เสียงหน้าต่างนี้: แยกตามหน้าต่างอัตโนมัติ (--hwnd)</div>
+              </div>
+            </div>
+
+            <div class="screen-ctrl-strip" style="margin-top:10px;">
+              <div class="mixer-group" title="ปรับระดับเสียงของหน้าต่างนี้แบบเรียลไทม์">
+                <button type="button" class="btn sm btn-mute-toggle" id="btn-mute-${escapeHtml(wc.id)}" aria-label="เปิด/ปิดเสียง">🔊</button>
+                <input type="range" class="mixer-slider" id="vol-${escapeHtml(wc.id)}" min="0" max="100" step="1" value="100">
+                <span class="mixer-pct mono" id="vol-pct-${escapeHtml(wc.id)}">100%</span>
+              </div>
+              <label class="standby-toggle-pill" id="standby-wrap-${escapeHtml(wc.id)}" title="สลับพักหน้าจอโลโก้สำหรับหน้าต่างนี้">
+                <span class="standby-toggle-label">
+                  ${STANDBY_ICON_SVG}
+                  <span id="standby-txt-${escapeHtml(wc.id)}">พักจอ</span>
+                </span>
+                <span class="switch switch-standby">
+                  <input type="checkbox" id="chk-standby-${escapeHtml(wc.id)}">
+                  <span></span>
+                </span>
+              </label>
+            </div>
+
+            <div class="card-actions" style="margin-top:10px;">
+              <button type="button" class="btn sm primary hidden w-restore-btn" id="wrestore-${escapeHtml(wc.id)}" data-hwnd="${escapeHtml(wc.hwnd)}">กู้คืนหน้าต่าง</button>
+              <button type="button" class="btn sm ghost w-copy-btn" data-id="${escapeHtml(wc.id)}">คัดลอกลิงก์</button>
+              <a class="btn sm ghost" href="/${escapeHtml(wc.id)}" target="_blank">เปิดดู</a>
+            </div>
+          </article>`;
+        })
+        .join('');
+
+      list.forEach((wc) => {
+        bindScreenControlHandlers(wc.id);
+        syncScreenControlUi(wc.id, wc, true);
+      });
+
+      windowChannelsGrid.querySelectorAll('.w-restore-btn').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const res = await apiPost('/api/windows/restore', { hwnd: btn.dataset.hwnd });
+          toast(res.ok ? 'กู้คืนหน้าต่างขึ้นมาแล้ว' : (res.error || 'กู้คืนหน้าต่างไม่สำเร็จ'), !res.ok);
+          refreshStatus(true);
+        });
+      });
+
+      windowChannelsGrid.querySelectorAll('.w-copy-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const base = (lastState && lastState.network && lastState.network.tvUrl) || location.origin;
+          const url = `${base}/${btn.dataset.id}`;
+          if (navigator.clipboard) navigator.clipboard.writeText(url).catch(() => {});
+          toast(`คัดลอกลิงก์ ${url} แล้ว`);
+        });
+      });
+    }
+
+    winModeThumbTick++;
+    const refreshThumbNow = winModeThumbTick % 2 === 1;
+    const ts = Date.now();
+    list.forEach((wc) => {
+      const titleEl = document.getElementById(`wtitle-${wc.id}`);
+      if (titleEl) {
+        titleEl.textContent = wc.windowTitle || wc.name;
+        titleEl.title = wc.windowTitle || wc.name;
+      }
+
+      const stEl = document.getElementById(`wstatus-${wc.id}`);
+      if (stEl) {
+        if (wc.minimized) {
+          stEl.className = 'state-pill warn';
+          stEl.innerHTML = `<i class="dot"></i><span>ถูกย่อ (Minimize)</span>`;
+        } else if (wc.status === 'running') {
+          stEl.className = 'state-pill live';
+          stEl.innerHTML = `<i class="dot"></i><span>LIVE ${Math.round(wc.liveFps || wc.effectiveFps || 60)} fps</span>`;
+        } else if (wc.status === 'error') {
+          stEl.className = 'state-pill err';
+          stEl.innerHTML = `<i class="dot"></i><span>ข้อผิดพลาด</span>`;
+        } else {
+          stEl.className = 'state-pill standby';
+          stEl.innerHTML = `<i class="dot"></i><span>พร้อมแสดง (0% GPU)</span>`;
+        }
+      }
+
+      const mEl = document.getElementById(`wmetrics-${wc.id}`);
+      if (mEl) {
+        const w = wc.effectiveWidth || wc.width;
+        const h = wc.effectiveHeight || wc.height;
+        const f = wc.effectiveFps || wc.fps;
+        const br = ((wc.effectiveBitrateKbps || wc.bitrateKbps) / 1000).toFixed(1);
+        const capTag = wc.wgcBackend ? `wgc:${wc.wgcBackend}` : (wc.captureBackend || 'wgc');
+        mEl.innerHTML = `<span>หน้าต่าง ${wc.winWidth}×${wc.winHeight} · สตรีม ${w}×${h}@${f} · ${br}M</span><span>${escapeHtml(capTag)} · ${escapeHtml(wc.encoder || '-')}</span>`;
+      }
+
+      const errEl = document.getElementById(`werr-${wc.id}`);
+      if (errEl) {
+        if (wc.lastError) {
+          errEl.textContent = wc.lastError;
+          errEl.classList.remove('hidden');
+        } else {
+          errEl.classList.add('hidden');
+        }
+      }
+
+      const vEl = document.getElementById(`wviewers-${wc.id}`);
+      if (vEl) {
+        const cnt = wc.connectedDevices || wc.viewers || 0;
+        vEl.innerHTML = cnt > 0
+          ? `<span class="viewer-locked">กำลังแสดงอยู่บน ${cnt} จอ</span> · <span class="mono">/${escapeHtml(wc.id)}</span>`
+          : `พร้อมเลือกบนหน้าเว็บ TV · <span class="mono">/${escapeHtml(wc.id)}</span>`;
+      }
+
+      const aEl = document.getElementById(`waudio-${wc.id}`);
+      if (aEl) {
+        if (wc.status !== 'running') {
+          aEl.className = 'muted';
+          aEl.textContent = 'เสียงหน้าต่างนี้: แยกตามหน้าต่างอัตโนมัติ (รอเปิดดู)';
+        } else if (wc.audioSharedWith && wc.audioSharedWith.length > 0) {
+          aEl.className = 'viewer-locked';
+          aEl.textContent = `เสียงใช้โปรเซสร่วม (${(wc.audioSharedExes || []).join(', ')}) — กด "เปิด Browser แยกเสียงใหม่" เพื่อแยกขาด 100%`;
+        } else if (wc.audioApps && wc.audioApps.length > 0) {
+          const names = Array.from(new Set(wc.audioApps.map((a) => a.exe))).join(', ');
+          const active = (wc.audioPeak || 0) > 60;
+          aEl.className = active ? '' : 'muted';
+          aEl.textContent = `เสียงหน้าต่างนี้: ${names}${active ? ' · กำลังส่งเสียง' : ' · เงียบ'}`;
+        } else {
+          aEl.className = 'muted';
+          aEl.textContent = 'เสียงหน้าต่างนี้: เงียบ';
+        }
+      }
+
+      const restoreBtn = document.getElementById(`wrestore-${wc.id}`);
+      if (restoreBtn) {
+        restoreBtn.classList.toggle('hidden', !wc.minimized);
+      }
+
+      const img = document.getElementById(`wthumb-${wc.id}`);
+      const ph = document.getElementById(`wthumb-ph-${wc.id}`);
+      if (img && ph && refreshThumbNow && !document.hidden) {
+        if (wc.minimized) {
+          img.style.display = 'none';
+          ph.style.display = '';
+          ph.textContent = 'ถูกย่อ';
+        } else {
+          img.onload = () => {
+            img.style.display = 'block';
+            ph.style.display = 'none';
+          };
+          img.onerror = () => {
+            img.style.display = 'none';
+            ph.style.display = '';
+          };
+          img.src = `/api/thumb/${wc.id}?t=${ts}`;
+        }
+      }
+
+      syncScreenControlUi(wc.id, wc, false);
+    });
+  }
+
   function updateConferenceSummary(data) {
     if (!confSummary || !data) return;
     const mode = data.runtimeMode || 'extend';
     const items = [];
-    if (data.duplicate) items.push(data.duplicate);
-    if (mode !== 'duplicate' && Array.isArray(data.screens)) {
-      items.push(...data.screens);
+    if (mode === 'windows') {
+      if (Array.isArray(data.windowChannels)) items.push(...data.windowChannels);
+    } else {
+      if (data.duplicate) items.push(data.duplicate);
+      if (mode !== 'duplicate' && Array.isArray(data.screens)) {
+        items.push(...data.screens);
+      }
     }
     const standbyCount = items.filter((x) => Boolean(x.standby)).length;
     const mutedCount = items.filter((x) => Boolean(x.audioMuted) || Number(x.audioVolume) === 0).length;
@@ -1901,7 +2223,8 @@
       const res = await apiPost('/api/mode', { mode: 'extend' });
       toast(res.ok ? 'สลับเป็นโหมด Extend + Duplicate แล้ว' : (res.error || 'สลับโหมดไม่สำเร็จ'), !res.ok);
       renderedSignature = '';
-      refreshStatus();
+      renderedWinChannelsSig = '';
+      refreshStatus(true);
     });
   }
 
@@ -1912,7 +2235,43 @@
       const res = await apiPost('/api/mode', { mode: 'duplicate' });
       toast(res.ok ? 'สลับเป็นโหมด Duplicate ล้วนแล้ว (0 จอเสมือน)' : (res.error || 'สลับโหมดไม่สำเร็จ'), !res.ok);
       renderedSignature = '';
-      refreshStatus();
+      renderedWinChannelsSig = '';
+      refreshStatus(true);
+    });
+  }
+
+  if (btnModeWindows) {
+    btnModeWindows.addEventListener('click', async () => {
+      if (lastState && lastState.runtimeMode === 'windows') return;
+      toast('กำลังสลับเป็นโหมด Windows...');
+      const res = await apiPost('/api/mode', { mode: 'windows' });
+      const n = Array.isArray(res.windowChannels) ? res.windowChannels.length : 0;
+      toast(res.ok ? `เปิด Windows Mode แล้ว — พบ ${n} หน้าต่างพร้อมเลือกบนหน้าเว็บ TV` : (res.error || 'สลับโหมดไม่สำเร็จ'), !res.ok);
+      renderedSignature = '';
+      renderedWinChannelsSig = '';
+      refreshStatus(true);
+    });
+  }
+
+  if (btnWinModeRefresh) {
+    btnWinModeRefresh.addEventListener('click', async () => {
+      const res = await apiPost('/api/windows/refresh');
+      const n = Array.isArray(res.windowChannels) ? res.windowChannels.length : (Array.isArray(res.windows) ? res.windows.length : 0);
+      toast(res.ok ? `รีเฟรชแล้ว — พบ ${n} หน้าต่างที่เปิดอยู่` : 'รีเฟรชรายการหน้าต่างไม่สำเร็จ', !res.ok);
+      refreshStatus(true);
+    });
+  }
+
+  if (btnWinModeBrowser) {
+    btnWinModeBrowser.addEventListener('click', async () => {
+      const res = await apiPost('/api/windows/open-browser');
+      if (res.ok) {
+        toast(`เปิด ${res.browser} โปรไฟล์แยกเสียงแล้ว — จะขึ้นบนหน้าเว็บ TV ใน 2 วินาที`);
+        if (res.warning) setTimeout(() => toast(res.warning), 3200);
+        setTimeout(() => refreshStatus(true), 1400);
+      } else {
+        toast(res.error || 'เปิดเบราว์เซอร์แยกไม่สำเร็จ', true);
+      }
     });
   }
 
@@ -2335,6 +2694,7 @@
 
   // ===== Online Backup (Cloudflare Tunnel) Controls & Offline QR =====
   const tunnelLiveBar = document.getElementById('tunnel-live-bar');
+  const tunnelShortLive = document.getElementById('tunnel-short-live');
   const tunnelUrlLive = document.getElementById('tunnel-url-live');
   const tunnelPinLive = document.getElementById('tunnel-pin-live');
   const tunnelQrMini = document.getElementById('tunnel-qr-mini');
@@ -2343,19 +2703,33 @@
   const btnTunnelStop = document.getElementById('btn-tunnel-stop');
   const tunnelPinVal = document.getElementById('tunnel-pin-val');
   const chkTunnelPin = document.getElementById('chk-tunnel-pin');
+  const chkTunnelStun = document.getElementById('chk-tunnel-stun');
+  const inpTunnelMaxViewers = document.getElementById('inp-tunnel-max-viewers');
+  const inpTunnelMaxBitrate = document.getElementById('inp-tunnel-max-bitrate');
+  const btnTunnelSaveCfg = document.getElementById('btn-tunnel-save-cfg');
   const tunnelQrBox = document.getElementById('tunnel-qr-box');
   const tunnelQrSvg = document.getElementById('tunnel-qr-svg');
+  const tunnelShortText = document.getElementById('tunnel-short-text');
   const tunnelUrlText = document.getElementById('tunnel-url-text');
   let lastQrTarget = '';
 
   function updateTunnelUi(t) {
     if (!t) return;
     const running = t.status === 'running' && t.url;
-    const starting = t.status === 'starting';
+    const starting = t.status === 'starting' || t.status === 'reconnecting';
 
     if (tunnelPinVal) tunnelPinVal.textContent = t.pin || '----';
     if (tunnelPinLive) tunnelPinLive.textContent = t.requirePin ? (t.pin || '----') : 'ปิด PIN';
     if (chkTunnelPin && document.activeElement !== chkTunnelPin) chkTunnelPin.checked = t.requirePin !== false;
+    if (chkTunnelStun && document.activeElement !== chkTunnelStun && typeof t.tunnelWebRtcStun === 'boolean') {
+      chkTunnelStun.checked = t.tunnelWebRtcStun;
+    }
+    if (inpTunnelMaxViewers && document.activeElement !== inpTunnelMaxViewers && typeof t.maxExternalViewers === 'number') {
+      inpTunnelMaxViewers.value = String(t.maxExternalViewers);
+    }
+    if (inpTunnelMaxBitrate && document.activeElement !== inpTunnelMaxBitrate && typeof t.tunnelMaxBitrateKbps === 'number') {
+      inpTunnelMaxBitrate.value = String(t.tunnelMaxBitrateKbps);
+    }
 
     if (btnTunnelStart) {
       btnTunnelStart.classList.toggle('hidden', running || starting);
@@ -2364,17 +2738,32 @@
     if (btnTunnelStop) btnTunnelStop.classList.toggle('hidden', !(running || starting));
 
     if (tunnelSub) {
+      const protoTag = t.protocol === 'quic'
+        ? 'Cloudflare QUIC'
+        : t.protocol === 'http2'
+        ? 'Cloudflare HTTP/2 (TCP 443)'
+        : t.protocol === 'ssh'
+        ? 'Fallback SSH (localhost.run)'
+        : '';
+      const extCnt = typeof t.externalViewers === 'number' ? t.externalViewers : 0;
+      const maxExt = typeof t.maxExternalViewers === 'number' ? t.maxExternalViewers : 6;
       if (!t.available) tunnelSub.textContent = 'ไม่พบ bin/cloudflared.exe — รัน scripts/download-deps.ps1 เพื่อดาวน์โหลด';
-      else if (running) tunnelSub.textContent = 'กำลังทำงาน — เปิดดูผ่านเน็ตภายนอกได้ทันที (โหมด MSE ภาพ+เสียงอัตโนมัติ)';
-      else if (starting) tunnelSub.textContent = 'กำลังเชื่อมต่อ Cloudflare Tunnel...';
+      else if (running) tunnelSub.textContent = `กำลังทำงาน (${protoTag || 'Online'}) · ผู้ชมออนไลน์ ${extCnt}/${maxExt} เครื่อง (ไม่ลดคุณภาพทีวีใน LAN)`;
+      else if (t.status === 'reconnecting') tunnelSub.textContent = t.error || 'ท่อ Tunnel หลุด กำลังเชื่อมต่อใหม่อัตโนมัติ...';
+      else if (starting) tunnelSub.textContent = 'กำลังเชื่อมต่อ Cloudflare Tunnel (QUIC → HTTP/2)...';
       else if (t.error) tunnelSub.textContent = `ผิดพลาด: ${t.error}`;
-      else tunnelSub.textContent = 'เปิดดูจากเน็ตคนละวง / 4G / 5G ได้โดยไม่ต้องลงแอปบน TV (โหมด MSE ภาพ+เสียง)';
+      else tunnelSub.textContent = 'เปิดดูจากเน็ตคนละวง / 4G / 5G ได้ (ลอง WebRTC Free STUN → สลับ Tunnel MSE อัตโนมัติ)';
     }
 
     if (tunnelLiveBar) tunnelLiveBar.classList.toggle('hidden', !(running || starting));
     if (tunnelQrBox) tunnelQrBox.classList.toggle('hidden', !running);
 
     if (running) {
+      const shortDisplay = t.shortUrl
+        ? `Shortlink: ${t.shortUrl}`
+        : (t.shortening ? 'กำลังสร้าง Shortlink...' : 'Shortlink ไม่พร้อมใช้งาน (กดสร้างใหม่หรือใช้ลิงก์เต็ม)');
+      if (tunnelShortLive) tunnelShortLive.textContent = shortDisplay;
+      if (tunnelShortText) tunnelShortText.textContent = t.shortUrl || (t.shortening ? 'กำลังสร้าง Shortlink...' : 'ยังไม่พร้อม — กดสร้าง Shortlink ใหม่');
       if (tunnelUrlLive) tunnelUrlLive.textContent = t.url;
       if (tunnelUrlText) tunnelUrlText.textContent = t.url;
       const qrPayload = t.requirePin && t.pin ? `${t.url}/?pin=${t.pin}` : t.url;
@@ -2384,7 +2773,8 @@
         if (tunnelQrMini) tunnelQrMini.innerHTML = window.renderQrSvg(qrPayload, 64);
       }
     } else if (starting) {
-      if (tunnelUrlLive) tunnelUrlLive.textContent = 'กำลังขอ URL จาก Cloudflare...';
+      if (tunnelShortLive) tunnelShortLive.textContent = 'กำลังรอสร้าง Shortlink...';
+      if (tunnelUrlLive) tunnelUrlLive.textContent = t.status === 'reconnecting' ? 'กำลังต่อ Tunnel ใหม่อัตโนมัติ...' : 'กำลังขอ URL จาก Cloudflare...';
     }
   }
 
@@ -2414,6 +2804,22 @@
     toast(`คัดลอกลิงก์ ${url} แล้ว`);
   }
 
+  function copyShortUrl() {
+    const shortUrl = lastState && lastState.tunnel && lastState.tunnel.shortUrl;
+    const fallbackUrl = lastState && lastState.tunnel && lastState.tunnel.url;
+    const target = shortUrl || fallbackUrl;
+    if (!target) return;
+    if (navigator.clipboard) navigator.clipboard.writeText(target).catch(() => {});
+    toast(shortUrl ? `คัดลอก Shortlink ${shortUrl} แล้ว` : `ยังไม่มี Shortlink — คัดลอกลิงก์เต็มแทนแล้ว`);
+  }
+
+  async function regenShortUrlAction() {
+    toast('กำลังสร้าง Shortlink ใหม่...');
+    const res = await apiPost('/api/tunnel/shortlink');
+    toast(res.ok && res.shortUrl ? `สร้าง Shortlink สำเร็จ: ${res.shortUrl}` : (res.error || 'สร้าง Shortlink ไม่สำเร็จ'), !res.ok);
+    refreshStatus();
+  }
+
   btnTunnelStart?.addEventListener('click', startTunnelAction);
   btnTunnelStop?.addEventListener('click', stopTunnelAction);
   document.getElementById('btn-tunnel-stop-live')?.addEventListener('click', stopTunnelAction);
@@ -2421,9 +2827,24 @@
   document.getElementById('btn-tunnel-regen-live')?.addEventListener('click', regenPinAction);
   document.getElementById('btn-tunnel-copy')?.addEventListener('click', copyTunnelUrl);
   document.getElementById('btn-tunnel-copy-live')?.addEventListener('click', copyTunnelUrl);
+  document.getElementById('btn-tunnel-copy-short')?.addEventListener('click', copyShortUrl);
+  document.getElementById('btn-tunnel-copy-short-live')?.addEventListener('click', copyShortUrl);
+  document.getElementById('btn-tunnel-regen-short')?.addEventListener('click', regenShortUrlAction);
   chkTunnelPin?.addEventListener('change', async () => {
     await apiPost('/api/tunnel/pin', { requirePin: chkTunnelPin.checked });
     toast(chkTunnelPin.checked ? 'เปิดบังคับใส่ PIN แล้ว' : 'ปิดการถาม PIN แล้ว');
+    refreshStatus();
+  });
+  chkTunnelStun?.addEventListener('change', async () => {
+    await apiPost('/api/tunnel/settings', { tunnelWebRtcStun: chkTunnelStun.checked });
+    toast(chkTunnelStun.checked ? 'เปิดลอง WebRTC P2P (Free STUN) ก่อน MSE แล้ว' : 'ปิด STUN P2P — ใช้ Tunnel MSE โดยตรง');
+    refreshStatus();
+  });
+  btnTunnelSaveCfg?.addEventListener('click', async () => {
+    const maxExternalViewers = Number(inpTunnelMaxViewers?.value) || 6;
+    const tunnelMaxBitrateKbps = Number(inpTunnelMaxBitrate?.value) || 2400;
+    const res = await apiPost('/api/tunnel/settings', { maxExternalViewers, tunnelMaxBitrateKbps });
+    toast(res.ok ? `บันทึกค่าจำกัด Tunnel แล้ว (${res.maxExternalViewers} เครื่อง / ${res.tunnelMaxBitrateKbps} kbps)` : 'บันทึกไม่สำเร็จ', !res.ok);
     refreshStatus();
   });
 
@@ -2647,6 +3068,7 @@
   btnSaveGlobal.addEventListener('click', async () => {
     const res = await apiPost('/api/settings/global', {
       encoder: selEncoder.value,
+      videoCodec: selVideoCodec ? selVideoCodec.value : 'h264',
       h264Profile: selProfile.value,
       networkMode: selNetMode.value,
       autoQuality: chkAutoQuality.checked,
@@ -2655,6 +3077,14 @@
     toast(res.ok ? 'บันทึกการตั้งค่ารวมแล้ว' : (res.error || 'บันทึกการตั้งค่ารวมไม่สำเร็จ'), !res.ok);
     refreshStatus(true);
   });
+
+  if (selVideoCodec) {
+    selVideoCodec.addEventListener('change', async () => {
+      const res = await apiPost('/api/settings/global', { videoCodec: selVideoCodec.value });
+      toast(res.ok ? `เปลี่ยน Video Codec เป็น ${selVideoCodec.value.toUpperCase()} แล้ว` : (res.error || 'อัปเดตไม่สำเร็จ'), !res.ok);
+      refreshStatus(true);
+    });
+  }
 
   chkAutoQuality.addEventListener('change', async () => {
     const res = await apiPost('/api/settings/global', { autoQuality: chkAutoQuality.checked });

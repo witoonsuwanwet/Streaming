@@ -1,8 +1,30 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const { execFile } = require('child_process');
 
+const VDD_HELPER_PATH = path.resolve(__dirname, '..', 'bin', 'vdd-helper.exe');
 let lastGoodDisplays = null;
+
+function normalizeDisplayList(rawList) {
+  const list = Array.isArray(rawList) ? rawList : rawList ? [rawList] : [];
+  if (list.length === 0) return null;
+  // Sort so primary is index 0, then left-to-right, top-to-bottom
+  list.sort((a, b) => {
+    if (a.primary !== b.primary) return a.primary ? -1 : 1;
+    if (a.x !== b.x) return a.x - b.x;
+    return a.y - b.y;
+  });
+  list.forEach((item, idx) => {
+    item.index = idx;
+    item.label = item.primary
+      ? `จอหลัก (${item.width}x${item.height})`
+      : `จอเสริม ${idx} (${item.width}x${item.height} @ ${item.x},${item.y})`;
+  });
+  lastGoodDisplays = list.map((d) => ({ ...d }));
+  return list;
+}
 
 function defaultFallbackDisplays() {
   if (Array.isArray(lastGoodDisplays) && lastGoodDisplays.length > 0) {
@@ -28,7 +50,8 @@ function defaultFallbackDisplays() {
  */
 function listWindowsDisplays() {
   return new Promise((resolve) => {
-    const psScript = `
+    const runPsFallback = () => {
+      const psScript = `
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -TypeDefinition @"
 using System;
@@ -56,37 +79,43 @@ foreach ($s in [System.Windows.Forms.Screen]::AllScreens) {
 }
 if ($result.Count -eq 0) { Write-Output "[]" } else { $result | ConvertTo-Json -Compress }
 `;
-    execFile(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', psScript],
-      { timeout: 6000, windowsHide: true },
-      (err, stdout) => {
-        if (err || !stdout || !stdout.trim()) {
-          return resolve(defaultFallbackDisplays());
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        { timeout: 6000, windowsHide: true },
+        (err, stdout) => {
+          if (err || !stdout || !stdout.trim()) {
+            return resolve(defaultFallbackDisplays());
+          }
+          try {
+            const normalized = normalizeDisplayList(JSON.parse(stdout.trim()));
+            resolve(normalized || defaultFallbackDisplays());
+          } catch {
+            resolve(defaultFallbackDisplays());
+          }
         }
-        try {
-          const parsed = JSON.parse(stdout.trim());
-          const list = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
-          if (list.length === 0) return resolve(defaultFallbackDisplays());
-          // Sort so primary is index 0, then left-to-right, top-to-bottom
-          list.sort((a, b) => {
-            if (a.primary !== b.primary) return a.primary ? -1 : 1;
-            if (a.x !== b.x) return a.x - b.x;
-            return a.y - b.y;
-          });
-          list.forEach((item, idx) => {
-            item.index = idx;
-            item.label = item.primary
-              ? `จอหลัก (${item.width}x${item.height})`
-              : `จอเสริม ${idx} (${item.width}x${item.height} @ ${item.x},${item.y})`;
-          });
-          lastGoodDisplays = list.map((d) => ({ ...d }));
-          resolve(list);
-        } catch {
-          resolve(defaultFallbackDisplays());
+      );
+    };
+
+    // Fast native Go Win32 EnumDisplayMonitors (<15ms, zero PowerShell/csc.exe spike, R3-14)
+    if (process.platform === 'win32' && fs.existsSync(VDD_HELPER_PATH)) {
+      execFile(
+        VDD_HELPER_PATH,
+        ['list-displays'],
+        { timeout: 2500, windowsHide: true, maxBuffer: 1024 * 1024 },
+        (err, stdout) => {
+          if (!err && stdout && stdout.trim()) {
+            try {
+              const normalized = normalizeDisplayList(JSON.parse(stdout.trim()));
+              if (normalized) return resolve(normalized);
+            } catch {}
+          }
+          runPsFallback();
         }
-      }
-    );
+      );
+      return;
+    }
+    runPsFallback();
   });
 }
 

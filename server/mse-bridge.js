@@ -6,8 +6,13 @@ const { spawn } = require('child_process');
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_WS_CTRL_BYTES = 16 * 1024;
 const MAX_MP4_BOX_BYTES = 16 * 1024 * 1024;
-// Tight 64 KB socket backpressure cap prevents slow Tunnel/Wi-Fi links from queuing >300ms of stale TCP backlog
-const MAX_SOCKET_BACKPRESSURE_BYTES = 64 * 1024;
+// Dynamic backpressure baselines (Phase 3): always larger than a single 1080p IDR so keyframes never cause a drop-spiral
+const MIN_LAN_BACKPRESSURE_BYTES = 256 * 1024;
+const MIN_EXT_BACKPRESSURE_BYTES = 384 * 1024;
+const MAX_DYNAMIC_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
+// External Tunnel coalescing reduces 60-100 micro WS frames/sec -> ~16-20 bursts/sec (4x less TLS/Cloudflare/appendBuffer overhead)
+const EXT_BATCH_WINDOW_MS = 55;
+const EXT_BATCH_MAX_BYTES = 32 * 1024;
 
 function encodeWsFrame(opcode, payload) {
   const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
@@ -41,9 +46,9 @@ function sendWsText(socket, text) {
   }
 }
 
-function sendWsPreEncoded(socket, frame, { allowDrop = true } = {}) {
+function sendWsPreEncoded(socket, frame, { allowDrop = true, maxBackpressureBytes = MIN_LAN_BACKPRESSURE_BYTES } = {}) {
   if (socket.destroyed || !socket.writable) return false;
-  if (allowDrop && socket.writableLength > MAX_SOCKET_BACKPRESSURE_BYTES) return false;
+  if (allowDrop && socket.writableLength > maxBackpressureBytes) return false;
   try {
     socket.write(frame);
     return true;
@@ -123,13 +128,24 @@ function isMoofKeyframe(moofBuf) {
  */
 function extractAvcCodec(moovBuf) {
   let videoCodec = 'avc1.42e029';
-  const idx = moovBuf.indexOf(Buffer.from('avcC', 'ascii'));
-  if (idx !== -1 && idx + 8 < moovBuf.length) {
-    const profile = moovBuf[idx + 5];
-    const compat = moovBuf[idx + 6];
-    const level = moovBuf[idx + 7];
-    const hex = (n) => n.toString(16).padStart(2, '0');
-    videoCodec = `avc1.${hex(profile)}${hex(compat)}${hex(level)}`;
+  const hvcIdx = moovBuf.indexOf(Buffer.from('hvcC', 'ascii'));
+  if (hvcIdx !== -1 && hvcIdx + 17 < moovBuf.length) {
+    const profileSpace = (moovBuf[hvcIdx + 5] >> 6) & 0x03;
+    const tierFlag = (moovBuf[hvcIdx + 5] >> 5) & 0x01;
+    const profileIdc = moovBuf[hvcIdx + 5] & 0x1f;
+    const levelIdc = moovBuf[hvcIdx + 16];
+    const spaceStr = ['', 'A', 'B', 'C'][profileSpace] || '';
+    const tierStr = tierFlag ? 'H' : 'L';
+    videoCodec = `hvc1.${spaceStr}${profileIdc}.6.${tierStr}${levelIdc}.90`;
+  } else {
+    const idx = moovBuf.indexOf(Buffer.from('avcC', 'ascii'));
+    if (idx !== -1 && idx + 8 < moovBuf.length) {
+      const profile = moovBuf[idx + 5];
+      const compat = moovBuf[idx + 6];
+      const level = moovBuf[idx + 7];
+      const hex = (n) => n.toString(16).padStart(2, '0');
+      videoCodec = `avc1.${hex(profile)}${hex(compat)}${hex(level)}`;
+    }
   }
   const hasAudio = moovBuf.indexOf(Buffer.from('mp4a', 'ascii')) !== -1;
   return hasAudio ? `${videoCodec}, mp4a.40.2` : videoCodec;
@@ -137,16 +153,132 @@ function extractAvcCodec(moovBuf) {
 
 /**
  * Manages on-demand zero-reencode (-c:v copy) fMP4 remuxing from Pion WebRTC Engine -> WebSocket MSE clients.
+ * Phase 3: Supports dual-cadence LAN (0ms) vs External Tunnel (55ms coalesced) delivery, dynamic IDR-safe backpressure,
+ * closed-loop client telemetry ABR feedback, external client cap, and automatic video-only -> audio+video upgrade.
  */
 class MseBridge {
-  constructor({ ffmpegPath, webrtcHttpPort, isAudioEnabled = null }) {
+  constructor({
+    ffmpegPath,
+    webrtcHttpPort,
+    isAudioEnabled = null,
+    getVideoCodec = null,
+    hasLiveAudio = null,
+    onExternalViewerChange = null,
+    onMseFeedback = null,
+    maxExternalClients = 6,
+  }) {
     this.ffmpegPath = ffmpegPath;
     this.webrtcHttpPort = webrtcHttpPort;
     this.isAudioEnabled = isAudioEnabled;
+    this.getVideoCodec = getVideoCodec;
+    this.hasLiveAudio = hasLiveAudio;
+    this.onExternalViewerChange = onExternalViewerChange;
+    this.onMseFeedback = onMseFeedback;
+    this.maxExternalClients = Math.max(1, Number(maxExternalClients) || 6);
     this.channels = new Map(); // streamId -> channel state
   }
 
-  handleUpgrade(req, socket, streamId, head = null) {
+  setMaxExternalClients(max) {
+    const n = Number(max);
+    if (Number.isFinite(n) && n >= 1) {
+      this.maxExternalClients = Math.min(50, Math.round(n));
+    }
+  }
+
+  getTotalExternalViewers() {
+    let total = 0;
+    for (const ch of this.channels.values()) {
+      for (const c of ch.clients) {
+        if (c.isExternal) total++;
+      }
+    }
+    return total;
+  }
+
+  getExternalViewerCount(streamId) {
+    const ch = this.channels.get(streamId);
+    if (!ch) return 0;
+    let n = 0;
+    for (const c of ch.clients) {
+      if (c.isExternal) n++;
+    }
+    return n;
+  }
+
+  allExternalSupportHevc(streamId) {
+    const ch = this.channels.get(streamId);
+    if (!ch) return true;
+    for (const c of ch.clients) {
+      if (c.isExternal && !c.supportsHevc) return false;
+    }
+    return true;
+  }
+
+  _emitExternalChange(streamId, channel) {
+    if (typeof this.onExternalViewerChange !== 'function') return;
+    let extCount = 0;
+    let allHevc = true;
+    if (channel && !channel.stopped) {
+      for (const c of channel.clients) {
+        if (c.isExternal) {
+          extCount++;
+          if (!c.supportsHevc) allHevc = false;
+        }
+      }
+    }
+    try {
+      this.onExternalViewerChange(streamId, { extCount, allHevc });
+    } catch {}
+  }
+
+  _emitMseFeedback(streamId, channel, force = false) {
+    if (typeof this.onMseFeedback !== 'function' || !channel || channel.stopped) return;
+    const now = Date.now();
+    if (!force && now - channel.lastFeedbackAt < 2500) return;
+
+    let extClients = 0;
+    let maxBufferedMs = 0;
+    let totalStalls = 0;
+    let totalDrops = 0;
+    for (const c of channel.clients) {
+      if (!c.isExternal) continue;
+      extClients++;
+      if (c.bufferedMs > maxBufferedMs) maxBufferedMs = c.bufferedMs;
+      totalStalls += c.stalls;
+      totalDrops += c.drops;
+      c.stalls = 0;
+      c.drops = 0;
+    }
+    if (extClients === 0) return;
+    channel.lastFeedbackAt = now;
+    try {
+      this.onMseFeedback(streamId, {
+        extClients,
+        maxBufferedMs,
+        stalls: totalStalls,
+        serverDrops: totalDrops,
+      });
+    } catch {}
+  }
+
+  handleUpgrade(req, socket, streamId, head = null, opts = {}) {
+    const isExternal = Boolean(opts && opts.isExternal);
+    const supportsHevc = !(opts && opts.supportsHevc === false);
+
+    if (isExternal && this.getTotalExternalViewers() >= this.maxExternalClients) {
+      try {
+        socket.end(
+          'HTTP/1.1 503 Service Unavailable\r\n' +
+            'Content-Type: text/plain; charset=utf-8\r\n' +
+            'Connection: close\r\n\r\n' +
+            'External viewer limit reached'
+        );
+      } catch {
+        try { socket.destroy(); } catch {}
+      }
+      return;
+    }
+
     const key = req.headers['sec-websocket-key'];
     if (!key) {
       socket.destroy();
@@ -171,6 +303,7 @@ class MseBridge {
         clients: new Set(),
         proc: null,
         stopped: false,
+        withAudio: false,
         initSegment: null,
         initFrame: null,
         codec: null,
@@ -179,19 +312,42 @@ class MseBridge {
         pendingMoof: null,
         pendingMoofKeyframe: false,
         pendingMoofVideo: false,
-        batchChunks: [],
-        batchBytes: 0,
-        batchHasKeyframe: false,
-        batchTimer: null,
+        lastKeyframeBytes: 96 * 1024,
+        // LAN accumulator: immediate 0ms video frame flush
+        lanChunks: [],
+        lanBytes: 0,
+        lanHasKeyframe: false,
+        lanTimer: null,
+        // External Tunnel accumulator: 55ms / 32KB coalesced bursts (immediate on IDR)
+        extChunks: [],
+        extBytes: 0,
+        extHasKeyframe: false,
+        extTimer: null,
         buffer: Buffer.alloc(0),
         restartTimer: null,
+        audioUpgradeTimer: null,
+        audioUpgradeChecks: 0,
+        lastFeedbackAt: 0,
         lastError: '',
       };
       this.channels.set(streamId, channel);
     }
 
-    const client = { socket, sentInit: false, awaitingKeyframe: true };
+    const client = {
+      socket,
+      isExternal,
+      supportsHevc,
+      sentInit: false,
+      awaitingKeyframe: true,
+      drops: 0,
+      bufferedMs: 0,
+      stalls: 0,
+      lastTelemetryAt: 0,
+    };
     channel.clients.add(client);
+    if (isExternal) {
+      this._emitExternalChange(streamId, channel);
+    }
 
     // If init segment is already ready, send immediately (client waits for next keyframe before appending media)
     if (channel.initFrame && channel.codecFrame) {
@@ -201,11 +357,21 @@ class MseBridge {
       }
     }
 
-    // Proper bounded RFC 6455 incoming WS frame handler (Ping / Close)
+    // Proper bounded RFC 6455 incoming WS frame handler (Ping / Close / Telemetry JSON)
+    const maxWsBufBytes = MAX_WS_CTRL_BYTES * 2;
     let wsBuf = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+    const killWsOversized = () => {
+      wsBuf = Buffer.alloc(0);
+      try {
+        if (!socket.destroyed && socket.writable) {
+          socket.write(encodeWsFrame(0x8, Buffer.from([0x03, 0xf1]))); // 1009 Too Big
+        }
+      } catch {}
+      try { socket.destroy(); } catch {}
+    };
     const processWs = () => {
-      if (wsBuf.length > MAX_WS_CTRL_BYTES * 2) {
-        socket.end();
+      if (wsBuf.length > maxWsBufBytes) {
+        killWsOversized();
         return;
       }
       while (wsBuf.length >= 2) {
@@ -221,14 +387,14 @@ class MseBridge {
           if (wsBuf.length < 10) return;
           const big = wsBuf.readBigUInt64BE(2);
           if (big > BigInt(MAX_WS_CTRL_BYTES)) {
-            socket.end();
+            killWsOversized();
             return;
           }
           payloadLen = Number(big);
           offset = 10;
         }
         if (payloadLen > MAX_WS_CTRL_BYTES) {
-          socket.end();
+          killWsOversized();
           return;
         }
         const maskSize = masked ? 4 : 0;
@@ -252,11 +418,30 @@ class MseBridge {
           if (!socket.destroyed && socket.writable) {
             try { socket.write(encodeWsFrame(0xA, payload.subarray(0, 125))); } catch {}
           }
+        } else if (opcode === 0x1 && payload.length > 0) {
+          // Closed-loop MSE client telemetry ({ type: 'telemetry', bufferedMs, stalls, rxKbps })
+          try {
+            const msg = JSON.parse(payload.toString('utf8'));
+            if (msg && msg.type === 'telemetry') {
+              const bMs = Number(msg.bufferedMs);
+              const st = Number(msg.stalls);
+              if (Number.isFinite(bMs) && bMs >= 0 && bMs <= 60000) client.bufferedMs = bMs;
+              if (Number.isFinite(st) && st > 0) client.stalls += Math.min(20, Math.round(st));
+              client.lastTelemetryAt = Date.now();
+              if (client.isExternal) {
+                this._emitMseFeedback(streamId, channel, false);
+              }
+            }
+          } catch {}
         }
       }
     };
     if (wsBuf.length > 0) processWs();
     socket.on('data', (chunk) => {
+      if (wsBuf.length + chunk.length > maxWsBufBytes) {
+        killWsOversized();
+        return;
+      }
       wsBuf = wsBuf.length ? Buffer.concat([wsBuf, chunk]) : chunk;
       processWs();
     });
@@ -266,6 +451,9 @@ class MseBridge {
       if (cleaned) return;
       cleaned = true;
       channel.clients.delete(client);
+      if (isExternal) {
+        this._emitExternalChange(streamId, channel);
+      }
       if (channel.clients.size === 0) {
         this._stopChannel(streamId, channel);
       }
@@ -280,12 +468,61 @@ class MseBridge {
     }
   }
 
+  restartChannel(streamId) {
+    const channel = this.channels.get(streamId);
+    if (!channel || channel.stopped || channel.clients.size === 0) return;
+    clearTimeout(channel.restartTimer);
+    channel.restartTimer = null;
+    clearTimeout(channel.audioUpgradeTimer);
+    channel.audioUpgradeTimer = null;
+    if (channel.proc) {
+      try { channel.proc.kill('SIGKILL'); } catch {}
+      channel.proc = null;
+    }
+    const wantAudio = typeof this.isAudioEnabled === 'function' ? Boolean(this.isAudioEnabled()) : true;
+    this._startRemuxer(streamId, channel, wantAudio);
+  }
+
+  _scheduleAudioUpgradeCheck(streamId, channel) {
+    clearTimeout(channel.audioUpgradeTimer);
+    channel.audioUpgradeTimer = null;
+    if (channel.stopped || channel.withAudio || channel.clients.size === 0) return;
+    if (typeof this.hasLiveAudio !== 'function') return;
+    const audioAllowed = typeof this.isAudioEnabled === 'function' ? Boolean(this.isAudioEnabled()) : true;
+    if (!audioAllowed || channel.audioUpgradeChecks >= 12) return;
+
+    channel.audioUpgradeTimer = setTimeout(async () => {
+      channel.audioUpgradeTimer = null;
+      if (channel.stopped || channel.withAudio || channel.clients.size === 0 || this.channels.get(streamId) !== channel) {
+        return;
+      }
+      const stillAllowed = typeof this.isAudioEnabled === 'function' ? Boolean(this.isAudioEnabled()) : true;
+      if (!stillAllowed) return;
+      channel.audioUpgradeChecks++;
+      let live = false;
+      try {
+        live = Boolean(await this.hasLiveAudio(streamId));
+      } catch {}
+      if (live && !channel.stopped && !channel.withAudio && channel.clients.size > 0 && this.channels.get(streamId) === channel) {
+        // Audio is now live on webrtc-engine: hot-upgrade remuxer cleanly to audio+video (fixes T-03!)
+        if (channel.proc) {
+          try { channel.proc.kill('SIGKILL'); } catch {}
+          channel.proc = null;
+        }
+        this._startRemuxer(streamId, channel, true);
+      } else {
+        this._scheduleAudioUpgradeCheck(streamId, channel);
+      }
+    }, 5000);
+  }
+
   _startRemuxer(streamId, channel, withAudio = true) {
     if (channel.stopped || channel.clients.size === 0) return;
     if (this.channels.get(streamId) !== channel) return;
     const tapUrl = `http://127.0.0.1:${this.webrtcHttpPort}/tap/${streamId}`;
     const audioTapUrl = `http://127.0.0.1:${this.webrtcHttpPort}/tap-audio/${streamId}`;
 
+    channel.withAudio = Boolean(withAudio);
     channel.initSegment = null;
     channel.initFrame = null;
     channel.codec = null;
@@ -294,11 +531,18 @@ class MseBridge {
     channel.pendingMoof = null;
     channel.pendingMoofKeyframe = false;
     channel.pendingMoofVideo = false;
-    channel.batchChunks = [];
-    channel.batchBytes = 0;
-    channel.batchHasKeyframe = false;
-    clearTimeout(channel.batchTimer);
-    channel.batchTimer = null;
+    channel.lanChunks = [];
+    channel.lanBytes = 0;
+    channel.lanHasKeyframe = false;
+    clearTimeout(channel.lanTimer);
+    channel.lanTimer = null;
+    channel.extChunks = [];
+    channel.extBytes = 0;
+    channel.extHasKeyframe = false;
+    clearTimeout(channel.extTimer);
+    channel.extTimer = null;
+    clearTimeout(channel.audioUpgradeTimer);
+    channel.audioUpgradeTimer = null;
     channel.buffer = Buffer.alloc(0);
     for (const c of channel.clients) {
       c.sentInit = false;
@@ -306,6 +550,8 @@ class MseBridge {
     }
     const startedAt = Date.now();
 
+    const inCodec = typeof this.getVideoCodec === 'function' ? this.getVideoCodec(streamId) : 'h264';
+    const inVideoFmt = (inCodec === 'hevc' || inCodec === 'h265') ? 'hevc' : 'h264';
     const args = withAudio
       ? [
           '-hide_banner',
@@ -316,7 +562,7 @@ class MseBridge {
           '-use_wallclock_as_timestamps', '1',
           '-fflags', '+genpts+nobuffer+flush_packets+discardcorrupt',
           '-flags', 'low_delay',
-          '-f', 'h264',
+          '-f', inVideoFmt,
           '-i', tapUrl,
           '-probesize', '4096',
           '-analyzeduration', '10000',
@@ -351,7 +597,7 @@ class MseBridge {
           '-analyzeduration', '10000',
           '-fflags', '+nobuffer+flush_packets+discardcorrupt',
           '-flags', 'low_delay',
-          '-f', 'h264',
+          '-f', inVideoFmt,
           '-i', tapUrl,
           '-c:v', 'copy',
           '-an',
@@ -378,10 +624,19 @@ class MseBridge {
     });
     channel.proc = proc;
 
+    if (!withAudio) {
+      this._scheduleAudioUpgradeCheck(streamId, channel);
+    }
+
     const scheduleRestart = () => {
       if (channel.stopped || channel.clients.size === 0 || this.channels.get(streamId) !== channel) return;
-      // If audio+video mux failed before initSegment (e.g. audio disabled), immediately fall back to video-only!
-      const nextWithAudio = withAudio && !channel.initSegment && Date.now() - startedAt < 4000 ? false : true;
+      // Respect isAudioEnabled(); if audio+video mux failed before initSegment (e.g. cold audio startup),
+      // temporarily fall back to video-only and let audioUpgradeTimer hot-upgrade once audio is live (R3-01 + T-03)!
+      const audioAllowed = typeof this.isAudioEnabled === 'function' ? Boolean(this.isAudioEnabled()) : true;
+      const nextWithAudio = audioAllowed && withAudio && (Boolean(channel.initSegment) || Date.now() - startedAt >= 5000);
+      if (!nextWithAudio && audioAllowed) {
+        channel.audioUpgradeChecks = 0;
+      }
       clearTimeout(channel.restartTimer);
       channel.restartTimer = setTimeout(() => {
         channel.restartTimer = null;
@@ -462,9 +717,10 @@ class MseBridge {
         }
       } else if (boxType === 'moof') {
         const info = headerLen === 8 ? inspectMoof(box) : { isVideo: false, isKeyframe: false };
-        // Flush any prior non-keyframe batch BEFORE a keyframe so the keyframe starts at index 0 of the next batch
-        if (info.isKeyframe && channel.batchChunks.length > 0) {
-          this._flushBatch(channel);
+        // Flush prior non-keyframe batches BEFORE a keyframe so the keyframe starts at index 0 of the next batch
+        if (info.isKeyframe) {
+          if (channel.lanChunks.length > 0) this._flushLanBatch(streamId, channel);
+          if (channel.extChunks.length > 0) this._flushExtBatch(streamId, channel);
         }
         channel.pendingMoof = Buffer.from(box);
         channel.pendingMoofKeyframe = info.isKeyframe;
@@ -477,37 +733,61 @@ class MseBridge {
           channel.pendingMoof = null;
           channel.pendingMoofKeyframe = false;
           channel.pendingMoofVideo = false;
-          if (isKf) channel.batchHasKeyframe = true;
-          channel.batchChunks.push(fragment);
-          channel.batchBytes += fragment.length;
-          // Flush EVERY video frame immediately at 0ms (zero artificial batch delay over Cloudflare Tunnel!);
-          // tiny audio-only fragments coalesce for at most 8ms with the next video frame
-          if (isVid || isKf || channel.batchBytes >= 8 * 1024) {
-            this._flushBatch(channel);
-          } else if (!channel.batchTimer) {
-            channel.batchTimer = setTimeout(() => this._flushBatch(channel), 8);
+          if (isKf && fragment.length > 0) {
+            // Exponential moving average of IDR fragment size drives dynamic backpressure cap
+            channel.lastKeyframeBytes = Math.round(channel.lastKeyframeBytes * 0.5 + fragment.length * 0.5);
+          }
+
+          let hasLan = false;
+          let hasExt = false;
+          for (const c of channel.clients) {
+            if (c.isExternal) hasExt = true;
+            else hasLan = true;
+            if (hasLan && hasExt) break;
+          }
+
+          // 1. LAN path: 0ms per-video-frame flush (minimum latency on local fallback)
+          if (hasLan) {
+            if (isKf) channel.lanHasKeyframe = true;
+            channel.lanChunks.push(fragment);
+            channel.lanBytes += fragment.length;
+            if (isVid || isKf || channel.lanBytes >= 8 * 1024) {
+              this._flushLanBatch(streamId, channel);
+            } else if (!channel.lanTimer) {
+              channel.lanTimer = setTimeout(() => this._flushLanBatch(streamId, channel), 8);
+            }
+          }
+
+          // 2. External Tunnel path: 55ms / 32KB coalesced bursts (flush immediately on IDR for fast start/resync!)
+          if (hasExt) {
+            if (isKf) channel.extHasKeyframe = true;
+            channel.extChunks.push(fragment);
+            channel.extBytes += fragment.length;
+            if (isKf || channel.extBytes >= EXT_BATCH_MAX_BYTES) {
+              this._flushExtBatch(streamId, channel);
+            } else if (!channel.extTimer) {
+              channel.extTimer = setTimeout(() => this._flushExtBatch(streamId, channel), EXT_BATCH_WINDOW_MS);
+            }
           }
         }
       }
     }
   }
 
-  _flushBatch(channel) {
-    clearTimeout(channel.batchTimer);
-    channel.batchTimer = null;
-    if (channel.stopped || !channel.batchChunks || channel.batchChunks.length === 0) return;
-    const payload = channel.batchChunks.length === 1
-      ? channel.batchChunks[0]
-      : Buffer.concat(channel.batchChunks);
-    const hasKeyframe = channel.batchHasKeyframe;
-    channel.batchChunks = [];
-    channel.batchBytes = 0;
-    channel.batchHasKeyframe = false;
-
-    // Encode WebSocket binary frame ONCE for all viewers on this channel
+  _sendBatchToGroup(streamId, channel, chunks, hasKeyframe, targetExternal) {
+    if (channel.stopped || !chunks || chunks.length === 0) return;
+    const payload = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
     const frame = encodeWsFrame(0x2, payload);
 
+    const baseCap = targetExternal
+      ? Math.max(MIN_EXT_BACKPRESSURE_BYTES, Math.min(MAX_DYNAMIC_BACKPRESSURE_BYTES, channel.lastKeyframeBytes * 4))
+      : Math.max(MIN_LAN_BACKPRESSURE_BYTES, Math.min(MAX_DYNAMIC_BACKPRESSURE_BYTES, channel.lastKeyframeBytes * 3));
+    // Give IDR keyframes 1.8x headroom so an IDR never triggers a self-inflicted drop spiral!
+    const effectiveCap = hasKeyframe ? Math.min(MAX_DYNAMIC_BACKPRESSURE_BYTES * 2, Math.round(baseCap * 1.8)) : baseCap;
+
+    let anyExtDrop = false;
     for (const client of channel.clients) {
+      if (Boolean(client.isExternal) !== targetExternal) continue;
       if (!client.sentInit && channel.initFrame && channel.codecFrame) {
         if (sendWsPreEncoded(client.socket, channel.codecFrame, { allowDrop: false }) &&
             sendWsPreEncoded(client.socket, channel.initFrame, { allowDrop: false })) {
@@ -519,11 +799,40 @@ class MseBridge {
         if (!hasKeyframe) continue;
         client.awaitingKeyframe = false;
       }
-      if (!sendWsPreEncoded(client.socket, frame, { allowDrop: true })) {
-        // Dropped due to TCP backpressure: wait for the next IDR keyframe instead of feeding corrupt P-frames!
+      if (!sendWsPreEncoded(client.socket, frame, { allowDrop: true, maxBackpressureBytes: effectiveCap })) {
+        // Dropped due to sustained TCP backpressure: wait cleanly for next IDR instead of feeding corrupt P-frames!
         client.awaitingKeyframe = true;
+        client.drops++;
+        if (targetExternal) anyExtDrop = true;
       }
     }
+    if (anyExtDrop) {
+      this._emitMseFeedback(streamId, channel, false);
+    }
+  }
+
+  _flushLanBatch(streamId, channel) {
+    clearTimeout(channel.lanTimer);
+    channel.lanTimer = null;
+    if (channel.stopped || !channel.lanChunks || channel.lanChunks.length === 0) return;
+    const chunks = channel.lanChunks;
+    const hasKf = channel.lanHasKeyframe;
+    channel.lanChunks = [];
+    channel.lanBytes = 0;
+    channel.lanHasKeyframe = false;
+    this._sendBatchToGroup(streamId, channel, chunks, hasKf, false);
+  }
+
+  _flushExtBatch(streamId, channel) {
+    clearTimeout(channel.extTimer);
+    channel.extTimer = null;
+    if (channel.stopped || !channel.extChunks || channel.extChunks.length === 0) return;
+    const chunks = channel.extChunks;
+    const hasKf = channel.extHasKeyframe;
+    channel.extChunks = [];
+    channel.extBytes = 0;
+    channel.extHasKeyframe = false;
+    this._sendBatchToGroup(streamId, channel, chunks, hasKf, true);
   }
 
   _stopChannel(streamId, expectedChannel = null) {
@@ -533,8 +842,12 @@ class MseBridge {
     channel.stopped = true;
     clearTimeout(channel.restartTimer);
     channel.restartTimer = null;
-    clearTimeout(channel.batchTimer);
-    channel.batchTimer = null;
+    clearTimeout(channel.lanTimer);
+    channel.lanTimer = null;
+    clearTimeout(channel.extTimer);
+    channel.extTimer = null;
+    clearTimeout(channel.audioUpgradeTimer);
+    channel.audioUpgradeTimer = null;
     if (channel.proc) {
       try {
         channel.proc.kill('SIGKILL');
@@ -542,6 +855,20 @@ class MseBridge {
       channel.proc = null;
     }
     this.channels.delete(streamId);
+  }
+
+  closeChannel(streamId) {
+    const channel = this.channels.get(streamId);
+    if (!channel) return;
+    channel.stopped = true;
+    for (const client of Array.from(channel.clients)) {
+      try {
+        client.socket.destroy();
+      } catch {}
+    }
+    channel.clients.clear();
+    this._stopChannel(streamId, channel);
+    this._emitExternalChange(streamId, null);
   }
 
   getViewerCount(streamId) {

@@ -27,10 +27,19 @@
   let zoom = 1.0; // 1.0 = fit all screens, up to 4.0 (400%)
   let activeTiles = [];
   const peers = new Map();
+  const peerSessionUrls = new Map(); // screenId -> WHEP session Location URL (R3-05)
   const peerGraceTimers = new Map();
   const peerReconnectTimers = new Map();
   let audioPc = null;
+  let audioSessionUrl = null;
   let audioOn = false;
+
+  function sendWhepDelete(url) {
+    if (!url || !url.startsWith('/whep/')) return;
+    try {
+      fetch(url, { method: 'DELETE', keepalive: true }).catch(() => {});
+    } catch {}
+  }
 
   let inputWs = null;
   let inputWsReconnectTimer = null;
@@ -212,8 +221,15 @@
         body: peer.localDescription.sdp,
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const loc = res.headers.get('Location');
       const ans = await res.text();
-      if (audioPc !== peer) return;
+      if (audioPc !== peer) {
+        if (loc && loc.startsWith('/whep/')) sendWhepDelete(loc);
+        return;
+      }
+      if (loc && loc.startsWith('/whep/')) {
+        audioSessionUrl = loc;
+      }
       await peer.setRemoteDescription({ type: 'answer', sdp: ans });
       audioOn = true;
       btnAudio.textContent = 'เสียง: เปิด';
@@ -226,6 +242,11 @@
   }
 
   function stopAudio() {
+    if (audioSessionUrl) {
+      const delUrl = audioSessionUrl;
+      audioSessionUrl = null;
+      sendWhepDelete(delUrl);
+    }
     if (audioPc) { try { audioPc.close(); } catch {} audioPc = null; }
     audioEl.srcObject = null;
     audioOn = false;
@@ -482,6 +503,11 @@
     clearTimeout(peerGraceTimers.get(screenId));
     peerGraceTimers.delete(screenId);
     if (expectedPeer && peers.get(screenId) !== expectedPeer) return false;
+    const delUrl = peerSessionUrls.get(screenId);
+    if (delUrl) {
+      peerSessionUrls.delete(screenId);
+      sendWhepDelete(delUrl);
+    }
     const target = peers.get(screenId);
     peers.delete(screenId); // delete BEFORE close() so oniceconnectionstatechange never double-schedules reconnect!
     if (target) {
@@ -564,8 +590,15 @@
         if (fetchTimer) clearTimeout(fetchTimer);
       }
       if (!res.ok) throw new Error('not ready');
+      const loc = res.headers.get('Location');
       const ans = await res.text();
-      if (peers.get(screenId) !== peer) return;
+      if (peers.get(screenId) !== peer) {
+        if (loc && loc.startsWith('/whep/')) sendWhepDelete(loc);
+        return;
+      }
+      if (loc && loc.startsWith('/whep/')) {
+        peerSessionUrls.set(screenId, loc);
+      }
       await peer.setRemoteDescription({ type: 'answer', sdp: ans });
     } catch {
       if (closeTilePeer(screenId, peer, videoEl)) {
@@ -582,6 +615,10 @@
     peerGraceTimers.clear();
     for (const t of peerReconnectTimers.values()) clearTimeout(t);
     peerReconnectTimers.clear();
+    for (const [sid, url] of Array.from(peerSessionUrls.entries())) {
+      peerSessionUrls.delete(sid);
+      sendWhepDelete(url);
+    }
     for (const [sid, p] of Array.from(peers.entries())) {
       peers.delete(sid);
       try { p.close(); } catch {}
@@ -655,6 +692,44 @@
       wallInfo.textContent = 'เชื่อมต่อ Host ไม่สำเร็จ';
     }
   }
+
+  // Periodically refresh virtual desktop bounds so pointer mapping stays accurate after monitor/VDD changes (R3-28)
+  let boundsRefreshTimer = null;
+  async function refreshWallBounds() {
+    if (pageUnloading || document.hidden || activeTiles.length === 0) return;
+    try {
+      const res = await fetch('/api/status', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      const displays = data.displays || [];
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (let i = 0; i < activeTiles.length; i++) {
+        const entry = activeTiles[i];
+        const freshScreen = (data.screens || []).find((s) => s.id === entry.screen.id);
+        const dispIdx = freshScreen ? freshScreen.displayIndex : entry.screen.displayIndex;
+        const d = displays[dispIdx];
+        if (!d) continue;
+        entry.disp = d;
+        minX = Math.min(minX, d.x);
+        minY = Math.min(minY, d.y);
+        maxX = Math.max(maxX, d.x + d.width);
+        maxY = Math.max(maxY, d.y + d.height);
+      }
+      if (Number.isFinite(minX) && Number.isFinite(maxX)) {
+        const nextW = Math.max(1, maxX - minX);
+        const nextH = Math.max(1, maxY - minY);
+        if (bounds.minX !== minX || bounds.minY !== minY || bounds.width !== nextW || bounds.height !== nextH) {
+          bounds = { minX, minY, width: nextW, height: nextH };
+          wallInfo.textContent = `${activeTiles.length} จอ · ${bounds.width}×${bounds.height}`;
+          layoutCanvas();
+        }
+      }
+    } catch {}
+  }
+
+  window.addEventListener('focus', refreshWallBounds);
+  boundsRefreshTimer = setInterval(refreshWallBounds, 12000);
+  window.addEventListener('pagehide', () => { clearInterval(boundsRefreshTimer); });
 
   bootWall();
 })();
